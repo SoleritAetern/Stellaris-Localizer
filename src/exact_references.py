@@ -137,8 +137,8 @@ class ExactReferences:
                 if self._owns_vanilla_load and not window._vanilla_loaded:
                     window.apply_vanilla_rows(rows)
             except Exception as error:
-                self.vanilla = None  # The next request may retry a failed load.
-                window.statusBar().showMessage(QCoreApplication.translate("exact_references", "Справочник Stellaris недоступен: {0}").format(error), 15000)
+                self.vanilla = None
+                window.statusBar().showMessage(QCoreApplication.translate("exact_references", "Справочник базовой игры недоступен: {0}").format(error), 15000)
                 for request in list(self._requests):
                     request.finish("Vanilla", [])
             finally:

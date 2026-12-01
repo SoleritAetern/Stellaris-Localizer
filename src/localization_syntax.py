@@ -23,8 +23,8 @@ def is_whitespace_text(text):
 def escape_localization_text(text):
     """Serialize literal value text, including raw quotes and existing escapes.
 
-    Retain the legacy public name. Quotes inside a value need no additional
-    escaping; adding it would change the text returned by our lossless parser.
+    Quotes inside a value need no additional escaping; adding it would change
+    the text returned by the lossless parser.
     """
     slashes = len(text) - len(text.rstrip("\\"))
     # A final odd backslash would otherwise consume the entry's closing quote.
@@ -80,8 +80,7 @@ def parse_entry_line(raw):
         return None, None
     value = prefix["value"]
     quoted = VALUE_PATTERN.match(value)
-    # Keep the existing punctuation-tail repair: quoted comment text after
-    # `"Text". # ...` must not become part of the value under the wider grammar.
+    # Quoted comments after `"Text". # ...` remain outside the value.
     punctuation_comment = (quoted is not None and
                            re.match(r'[ \t]*[.,;][ \t]*#', value[quoted.end():]) is not None)
     match = None if punctuation_comment else ENTRY_PATTERN.fullmatch(raw)

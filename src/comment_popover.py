@@ -3,12 +3,13 @@
 from PySide6.QtCore import QCoreApplication
 
 import re
+from math import ceil
 
 from PySide6.QtCore import QAbstractProxyModel, QEvent, QModelIndex, QPersistentModelIndex, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QCursor, QFontMetrics, QKeySequence, QTextOption
+from PySide6.QtGui import QCursor, QFont, QKeySequence, QTextCursor, QTextOption
 
 from . import theme
-from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QPlainTextEdit, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QLayout, QPlainTextEdit, QVBoxLayout
 
 
 def single_line(text):
@@ -20,7 +21,8 @@ class CommentTextEdit(QPlainTextEdit):
     cancelled = Signal()
 
     def insertFromMimeData(self, source):
-        self.insertPlainText(single_line(source.text()))
+        if not self.isReadOnly():
+            self.insertPlainText(single_line(source.text()))
 
     def event(self, event):
         if event.type() == QEvent.Type.ShortcutOverride:
@@ -43,6 +45,8 @@ class CommentTextEdit(QPlainTextEdit):
 
 
 class CommentPopover(QFrame):
+    draftChanged = Signal(object, object, object)
+
     def __init__(self, view, working_model):
         # A child overlay, not a top-level window: no taskbar entry or modality.
         super().__init__(view.window())
@@ -64,19 +68,44 @@ class CommentPopover(QFrame):
                 border: 1px solid {theme.css('border.subtle')};
                 border-radius: 8px;
             }}
-            QFrame#commentPopover QLabel {{ background: transparent; border: none; }}
-            QFrame#commentPopover QPlainTextEdit {{ border-radius: 4px; padding: 4px; }}
+            QFrame#commentPopover QLabel {{
+                background: transparent; border: none; color: {theme.css('text.secondary')};
+            }}
+            QFrame#commentPopover QPlainTextEdit {{
+                color: {theme.css('text.primary')};
+                selection-background-color: {theme.css('selection.text.bg')};
+                selection-color: {theme.css('selection.text.fg')};
+            }}
+            QPlainTextEdit#authorComment {{ background: transparent; border: none; padding: 0; }}
+            QPlainTextEdit#translationComment {{
+                background: {theme.css('surface.control')};
+                border: 1px solid {theme.css('border.subtle')}; border-radius: 4px; padding: 2px;
+            }}
+            QPlainTextEdit#translationComment:hover {{ border-color: {theme.css('border.hover')}; }}
+            QPlainTextEdit#translationComment:focus {{ border-color: {theme.css('border.focus')}; }}
         """)
         layout = QVBoxLayout(self)
         layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(4)
         self.author_label = QLabel(QCoreApplication.translate("comment_popover", "Комментарий автора"), self)
         self.author = CommentTextEdit(self)
+        self.author.setObjectName("authorComment")
+        self.author.setFrameShape(QFrame.Shape.NoFrame)
+        self.author.document().setDocumentMargin(0)
         self.author.setReadOnly(True)
         self.translation_label = QLabel(QCoreApplication.translate("comment_popover", "Комментарий перевода"), self)
         self.translation = CommentTextEdit(self)
+        self.translation.setObjectName("translationComment")
+        self.translation.document().setDocumentMargin(2)
         self.translation.setPlaceholderText(QCoreApplication.translate("comment_popover", "Добавить комментарий…"))
+        label_font = QFont(self.font())
+        if label_font.pointSizeF() > 0:
+            label_font.setPointSizeF(max(8, label_font.pointSizeF() - 1))
+        else:
+            label_font.setPixelSize(max(8, label_font.pixelSize() - 1))
+        for label in (self.author_label, self.translation_label):
+            label.setFont(label_font)
         for editor in (self.author, self.translation):
             editor.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
             editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -85,13 +114,6 @@ class CommentPopover(QFrame):
             editor.accepted.connect(self.accept)
         for widget in (self.author_label, self.author, self.translation_label, self.translation):
             layout.addWidget(widget)
-        buttons = QHBoxLayout()
-        buttons.addStretch()
-        self.ok = QPushButton(QCoreApplication.translate("comment_popover", "ОК"), self)
-        self.ok.setFixedWidth(64)
-        self.ok.clicked.connect(self.accept)
-        buttons.addWidget(self.ok)
-        layout.addLayout(buttons)
         self.hover_timer = QTimer(self)
         self.hover_timer.setSingleShot(True)
         self.hover_timer.setInterval(350)
@@ -107,6 +129,7 @@ class CommentPopover(QFrame):
         self.geometry_timer.setSingleShot(True)
         self.geometry_timer.timeout.connect(self.reposition)
         self.translation.textChanged.connect(self.schedule_geometry)
+        self.translation.textChanged.connect(self.notify_draft)
         self.view.verticalScrollBar().valueChanged.connect(self.schedule_geometry)
         self.view.verticalScrollBar().rangeChanged.connect(self.schedule_geometry)
         working_model.dataChanged.connect(self._model_changed)
@@ -117,7 +140,7 @@ class CommentPopover(QFrame):
         if self.pinned:
             return
         self.hover_timer.stop()
-        if action != "comment" and not action.startswith("inline_comment_"):
+        if action != "comment":
             self.pending_index = QPersistentModelIndex()
             return
         row = index.data(Qt.ItemDataRole.UserRole) if index.isValid() else None
@@ -135,6 +158,12 @@ class CommentPopover(QFrame):
         index, action = self.view._action_at(self.view.viewport().mapFromGlobal(QCursor.pos()))
         if self.pending_index.isValid() and self.pending_index == index and self.pending_action == action:
             self.open(QModelIndex(self.pending_index), self.pending_action, edit=False)
+
+    def toggle(self, index, action="comment"):
+        if self.isVisible() and self.pinned and self.display_index == index and self.action == action:
+            self.finish()
+        else:
+            self.open(index, action, edit=True)
 
     def open(self, index, action="comment", *, edit=True):
         if not index.isValid():
@@ -161,23 +190,33 @@ class CommentPopover(QFrame):
         self._set_author(row)
         self.translation.setPlainText(self.original or "")
         self.translation.setReadOnly(not self.editable)
-        self.ok.setVisible(self.pinned)
         self._loading = False
         if not self.reposition(opening=True):
             return
         self.show()
+        self.notify_draft()
         self.raise_()
         self.pointer_timer.start()
         if self.editable:
             self.translation.setFocus(Qt.FocusReason.OtherFocusReason)
+            if self.original:
+                self.translation.moveCursor(QTextCursor.MoveOperation.End)
 
     def _set_author(self, row):
         changed = "accepted_source_comment" in row and row.get("accepted_source_comment") != row.get("new_comment")
         self.author_label.setText(QCoreApplication.translate("comment_popover", "Комментарий автора") + (" *" if changed else ""))
-        self.author_label.setVisible(row.get("new_comment") is not None or changed)
+        self.author_label.setVisible(row.get("new_comment") is not None)
         self.author.setVisible(row.get("new_comment") is not None)
         self.author.setPlainText(row.get("new_comment") or "")
         self.author_label.setToolTip(QCoreApplication.translate("comment_popover", "Комментарий автора изменён после подтверждения") if changed else "")
+
+    def notify_draft(self):
+        if self._loading:
+            return
+        value = single_line(self.translation.toPlainText())
+        values = ({"ru_comment": value if value.strip() else None}
+                  if self.editable and value != (self.original or "") else None)
+        self.draftChanged.emit(self, self.source_index, values)
 
     def _anchor(self):
         index = QModelIndex(self.display_index)
@@ -190,12 +229,7 @@ class CommentPopover(QFrame):
         # Exactly one visible row; this does not invalidate its layout or height.
         option = self.view._option(index)
         delegate = self.view.itemDelegate()
-        if self.action.startswith("inline_comment_"):
-            label = self.action.removeprefix("inline_comment_")
-            candidates = [area for area, _, name in delegate.comment_rects(option, index) if name == label]
-            anchor = candidates[0] if candidates else QRect()
-        else:
-            anchor = delegate.row_layout(option, index).actions["comment"].translated(rect.topLeft())
+        anchor = delegate.row_layout(option, index).actions["comment"].translated(rect.topLeft())
         if anchor.isEmpty():
             return QRect()
         # A tall partially visible entry may have its header above the viewport.
@@ -216,11 +250,37 @@ class CommentPopover(QFrame):
         self.anchor_rect = anchor
         bounds = self.parentWidget().rect().adjusted(8, 8, -8, -8)
         width = min(400, max(1, bounds.width()))
+        self.ensurePolished()
+        self.resize(width, self.height())
+        self.layout().activate()
+        heights = []
         for editor, maximum in ((self.author, 120), (self.translation, 160)):
-            metrics = QFontMetrics(editor.font())
-            size = metrics.boundingRect(QRect(0, 0, max(1, width - 50), 10000),
-                                        Qt.TextFlag.TextWordWrap, editor.toPlainText() or " ")
-            editor.setFixedHeight(min(maximum, max(54, size.height() + 22)))
+            if editor.isHidden():
+                continue
+            # Measure native wrapping at the actual field width. Ignore the
+            # previous scrollbar while sizing; capped long fields keep theirs.
+            editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            document = editor.document()
+            block = document.begin()
+            text_height = document.documentMargin()
+            while block.isValid():
+                text_height += document.documentLayout().blockBoundingRect(block).height()
+                block = block.next()
+            margins = editor.contentsMargins()
+            # QPlainTextEdit also needs one pixel for the final caret; without
+            # it even a single line gets an unnecessary vertical scrollbar.
+            heights.append((editor, min(maximum, ceil(text_height) + margins.top() + margins.bottom() + 1)))
+            editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        widgets = (self.author_label, self.author, self.translation_label, self.translation)
+        visible = [widget for widget in widgets if not widget.isHidden()]
+        margins = self.layout().contentsMargins()
+        fixed = (margins.top() + margins.bottom() + self.layout().spacing() * (len(visible) - 1)
+                 + sum(label.sizeHint().height() for label in (self.author_label, self.translation_label)
+                       if not label.isHidden()))
+        budget = max(len(heights), min(380, max(1, bounds.height())) - fixed)
+        total = max(1, sum(height for _, height in heights))
+        for editor, height in heights:
+            editor.setFixedHeight(max(1, int(height * min(1, budget / total))))
         self.layout().activate()
         height = min(380, self.sizeHint().height(), max(1, bounds.height()))
         self.resize(width, height)
@@ -237,7 +297,20 @@ class CommentPopover(QFrame):
 
     def _pointer_inside(self):
         point = QCursor.pos()
-        return self.rect().contains(self.mapFromGlobal(point)) or self.anchor_rect.contains(point)
+        return self._contains_point(point) or self.anchor_rect.contains(point)
+
+    def _contains_point(self, point):
+        if self.rect().contains(self.mapFromGlobal(point)):
+            return True
+        # Qt's standard editor menu is a child popup outside the panel bounds.
+        # Keep previews and drafts alive while selecting its Copy action.
+        popup = QApplication.activePopupWidget()
+        parent = popup
+        while parent is not None:
+            if parent is self:
+                return popup.rect().contains(popup.mapFromGlobal(point))
+            parent = parent.parentWidget()
+        return False
 
     def _check_pointer(self):
         if not self.display_index.isValid() or not self.view.isVisible():
@@ -286,6 +359,7 @@ class CommentPopover(QFrame):
                 if value != (self.original or ""):
                     self.working_model.set_comment(QModelIndex(self.source_index), value if value.strip() else None)
             self.editable = self.pinned = False
+            self.draftChanged.emit(self, None, None)
             self.hide()
             self.display_index = QPersistentModelIndex()
             self.source_index = QPersistentModelIndex()
@@ -297,7 +371,17 @@ class CommentPopover(QFrame):
         if not self.isVisible():
             return False
         kind = event.type()
-        if kind == QEvent.Type.MouseButtonPress and not self.rect().contains(self.mapFromGlobal(event.globalPosition().toPoint())):
+        if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick) and not self._contains_point(event.globalPosition().toPoint()):
+            # Application filters also see the native window's event, before
+            # the viewport. Leave icon presses to its press/release action.
+            local = self.view.viewport().mapFromGlobal(event.globalPosition().toPoint())
+            if event.button() == Qt.MouseButton.LeftButton and self.view.viewport().rect().contains(local):
+                _, action = self.view._action_at(local)
+                if action == "comment":
+                    return False
+            unrelated_close = getattr(self.view.window(), "is_unrelated_tab_close", None)
+            if unrelated_close is not None and unrelated_close(self.view, event.globalPosition().toPoint()):
+                return False
             self.finish()
         elif kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
             self.cancel()

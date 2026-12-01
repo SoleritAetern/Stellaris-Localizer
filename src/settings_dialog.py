@@ -6,19 +6,45 @@ import os
 import stat
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QRectF, Qt, Slot
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
-    QTabWidget, QToolButton, QVBoxLayout, QWidget,
+    QAbstractButton, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
+    QPushButton, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
-from PySide6.QtGui import QKeySequence
+from PySide6.QtGui import QKeySequence, QPainter, QPen
 
 from src.project_dialog import FolderRow
 from src.mod_discovery import discover_mods
 from src.initial_mod_paths import detect_initial_roots
 from src.shortcuts import SHORTCUTS, SHORTCUT_LABELS
 from src.i18n import current_ui_language
+from src.segmented_tabs import SegmentedTabBar
 from src import theme
+from src.update_ui import UpdateOperationWidget, show_changelog
+
+
+class _SettingsSwitch(QAbstractButton):
+    """Small native checkable control using the shared theme."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedSize(36, 20)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        track = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        active = self.isEnabled() and self.isChecked()
+        painter.setPen(QPen(theme.color("border.focus" if self.hasFocus() else "border.subtle"), 1))
+        painter.setBrush(theme.color("action.accent" if active else "surface.control"))
+        painter.drawRoundedRect(track, track.height() / 2, track.height() / 2)
+        center = track.right() - track.height() / 2 if self.isChecked() else track.left() + track.height() / 2
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(theme.color("text.primary" if active else
+                                     "text.secondary" if self.isEnabled() else "text.disabled"))
+        painter.drawEllipse(QRectF(center - 7, track.center().y() - 7, 14, 14))
 
 
 class PathHelpLabel(QLabel):
@@ -142,18 +168,39 @@ def path_status(kind, text):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings, parent=None, *, first_run=False):
+    def __init__(self, settings, parent=None, *, first_run=False, updates=None):
         super().__init__(parent)
         self.settings = settings
+        self._updates = updates
+        self._update_connections = []
+        self._changes_requested = False
         self.setWindowTitle(QCoreApplication.translate("settings_dialog", "Первоначальная настройка") if first_run else QCoreApplication.translate("settings_dialog", "Настройки"))
         self.setObjectName("settingsDialog")
+        self.setStyleSheet(f"""
+            QTabWidget#settingsTabs::pane {{ border:none; background:transparent; }}
+            QTabWidget#settingsTabs::tab-bar {{ alignment:left; }}
+            QFrame#settingsSection {{ background:{theme.css('surface.sidebar')};
+                border:1px solid {theme.css('border.subtle')}; border-radius:6px; }}
+            QLabel#settingsSectionHeading {{ color:{theme.css('text.primary')};
+                font-size:15px; font-weight:600; padding:0; }}
+            QLabel#settingsAppName {{ color:{theme.css('text.primary')}; font-size:14px; font-weight:600; }}
+            QLabel#settingsVersion, QLabel#settingsDescription {{ color:{theme.css('text.secondary')};
+                font-size:11px; font-weight:400; }}
+            QFrame#settingsSection QPushButton[role="secondary"]:disabled {{
+                color:{theme.css('text.disabled')}; background:{theme.css('surface.control')};
+                border:1px solid {theme.css('border.subtle')}; }}
+            QFrame#settingsFooter QPushButton {{ min-width:84px; padding:6px 14px;
+                border:1px solid {theme.css('border.hover')}; }}
+            QFrame#settingsFooter QPushButton:focus {{ border-color:{theme.css('border.focus')}; }}
+        """)
         self.resize(700, 320)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(10)
         self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self.tabs.tabBar().setExpanding(False)
+        self.tabs.setObjectName("settingsTabs")
+        self.tabs.setTabBar(SegmentedTabBar(self.tabs, object_name="settingsCategories"))
+        self.tabs.setDocumentMode(False)
         layout.addWidget(self.tabs, 1)
         paths_page = QWidget()
         paths_layout = QVBoxLayout(paths_page)
@@ -250,11 +297,21 @@ class SettingsDialog(QDialog):
             shortcuts.addWidget(value, row, 1, Qt.AlignmentFlag.AlignRight)
         shortcuts_layout.addLayout(shortcuts)
         shortcuts_layout.addStretch()
-        interface_page = QWidget()
-        interface_layout = QVBoxLayout(interface_page)
-        interface_layout.setContentsMargins(0, 8, 0, 0)
-        self.tabs.addTab(interface_page, self.tr("Интерфейс"))
-        language_row = QGridLayout()
+        application_page = QWidget()
+        application_layout = QVBoxLayout(application_page)
+        application_layout.setContentsMargins(0, 12, 0, 0)
+        application_layout.setSpacing(10)
+        self.tabs.addTab(application_page, self.tr("Приложение"))
+        language_heading = QLabel(self.tr("Язык"))
+        language_heading.setProperty("role", "section")
+        language_heading.setObjectName("settingsSectionHeading")
+        application_layout.addWidget(language_heading)
+        language_section = QFrame()
+        language_section.setObjectName("settingsSection")
+        language_row = QGridLayout(language_section)
+        language_row.setContentsMargins(12, 10, 12, 10)
+        language_row.setHorizontalSpacing(16)
+        language_row.setVerticalSpacing(6)
         language_label = QLabel(self.tr("Язык интерфейса"))
         self.language_combo = QComboBox()
         self.language_combo.addItem("Русский", "ru")
@@ -264,23 +321,148 @@ class SettingsDialog(QDialog):
         self.language_combo.setAccessibleName(language_label.text())
         language_row.addWidget(language_label, 0, 0)
         language_row.addWidget(self.language_combo, 0, 1)
-        language_row.setColumnStretch(2, 1)
-        interface_layout.addLayout(language_row)
+        language_row.setColumnStretch(0, 1)
         self.language_restart_hint = QLabel(self.tr("Изменение вступит в силу после перезапуска."))
         self.language_restart_hint.setProperty("role", "muted")
         self.language_restart_hint.setWordWrap(True)
-        interface_layout.addWidget(self.language_restart_hint)
-        interface_layout.addStretch()
+        language_row.addWidget(self.language_restart_hint, 1, 0, 1, 2)
+        application_layout.addWidget(language_section)
+        updates_heading = QLabel(self.tr("Обновление"))
+        updates_heading.setProperty("role", "section")
+        updates_heading.setObjectName("settingsSectionHeading")
+        application_layout.addWidget(updates_heading)
+        updates_section = QFrame()
+        updates_section.setObjectName("settingsSection")
+        updates_section.setMinimumHeight(64)
+        version_row = QHBoxLayout(updates_section)
+        version_row.setContentsMargins(12, 10, 12, 10)
+        version_row.setSpacing(16)
+        self.update_operation = UpdateOperationWidget(updates_section)
+        self.version_label = self.update_operation.versions
+        self.version_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.check_updates_button = self.update_operation.download
+        self.changes_button = QPushButton(self.tr("Изменения"))
+        for button in (self.check_updates_button, self.changes_button):
+            button.setProperty("role", "secondary")
+            button.setEnabled(updates is not None)
+        self.update_operation.actions.addWidget(self.changes_button)
+        version_row.addWidget(self.update_operation)
+        application_layout.addWidget(updates_section)
+        self.update_result_label = self.update_operation.status
+        if updates is not None:
+            self.update_operation.bind(updates)
+        else:
+            self.update_operation.show()
+            self.update_operation.status.hide()
+            self.update_operation.progress.hide()
+        automatic_section = QFrame()
+        automatic_section.setObjectName("settingsSection")
+        automatic_section.setMinimumHeight(72)
+        automatic_row = QHBoxLayout(automatic_section)
+        automatic_row.setContentsMargins(12, 12, 12, 12)
+        automatic_row.setSpacing(16)
+        automatic_text = QVBoxLayout()
+        automatic_text.setContentsMargins(0, 0, 0, 0)
+        automatic_text.setSpacing(3)
+        automatic_text.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        automatic_title = QLabel(self.tr("Проверять обновления автоматически"))
+        automatic_title.setWordWrap(True)
+        automatic_text.addWidget(automatic_title)
+        automatic_description = QLabel(self.tr("Проверять обновления при запуске приложения"))
+        automatic_description.setObjectName("settingsDescription")
+        automatic_description.setWordWrap(True)
+        automatic_text.addWidget(automatic_description)
+        automatic_row.addLayout(automatic_text, 1)
+        automatic_controls = QHBoxLayout()
+        automatic_controls.setContentsMargins(0, 0, 0, 0)
+        automatic_controls.setSpacing(8)
+        self.update_state_label = QLabel()
+        self.update_state_label.setProperty("role", "muted")
+        automatic_controls.addWidget(self.update_state_label)
+        self.auto_updates = _SettingsSwitch()
+        self.auto_updates.setAccessibleName(automatic_title.text())
+        self.auto_updates.setAccessibleDescription(automatic_description.text())
+        self.auto_updates.setChecked(settings.auto_check_updates)
+        self.auto_updates.toggled.connect(self._update_automatic_label)
+        self._update_automatic_label(self.auto_updates.isChecked())
+        automatic_controls.addWidget(self.auto_updates)
+        automatic_row.addLayout(automatic_controls)
+        application_layout.addWidget(automatic_section)
+        application_layout.addStretch()
         self.language_combo.currentIndexChanged.connect(self._update_language_hint)
         self._update_language_hint()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText(QCoreApplication.translate("settings_dialog", "Продолжить") if first_run else QCoreApplication.translate("settings_dialog", "Сохранить"))
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(QCoreApplication.translate("settings_dialog", "Отмена"))
+        buttons.button(QDialogButtonBox.StandardButton.Save).setProperty("role", "primary")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setProperty("role", "secondary")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons, 0, Qt.AlignmentFlag.AlignRight)
+        footer = QFrame()
+        footer.setObjectName("settingsFooter")
+        footer.setProperty("role", "dialogFooter")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(0, 10, 0, 0)
+        footer_layout.addWidget(buttons, 1, Qt.AlignmentFlag.AlignRight)
+        layout.addWidget(footer)
         self.ensurePolished()
         theme.align_form_controls(tuple(row.control for row in (self.projects, self.mods, self.workshop, self.game)))
+        theme.align_form_controls((self.language_combo, self.check_updates_button, self.changes_button))
+        theme.align_form_controls((), buttons=(buttons.button(QDialogButtonBox.StandardButton.Save),
+                                              buttons.button(QDialogButtonBox.StandardButton.Cancel)))
+
+        if updates is not None:
+            service = updates.service
+            self.changes_button.clicked.connect(self._show_changes)
+            self._update_connections = [service.checkingChanged.connect(self._update_checking),
+                                        service.finished.connect(self._update_finished)]
+            self.finished.connect(self._disconnect_updates)
+            if service.is_checking:
+                self._update_checking(True)
+            elif service.last_result is not None:
+                self._update_finished(service.last_result)
+
+    @Slot(bool)
+    def _update_automatic_label(self, checked):
+        self.update_state_label.setText(self.tr("Вкл.") if checked else self.tr("Выкл."))
+
+    @Slot(bool)
+    def _update_checking(self, checking):
+        self.update_operation.refresh()
+
+    @Slot()
+    def _check_updates(self):
+        self._update_checking(True)
+        if not self._updates.request_check():
+            self._changes_requested = False
+            self._update_checking(False)
+            self.update_operation.show_check_error()
+
+    @Slot()
+    def _show_changes(self):
+        service = self._updates.service
+        if self._updates.preparation.busy or self._updates.preparation.extracted is not None:
+            show_changelog(self._updates.preparation.result, self)
+        elif service.last_result is not None and not service.is_checking:
+            show_changelog(service.last_result, self)
+        else:
+            self._changes_requested = True
+            self._check_updates()
+
+    @Slot(object)
+    def _update_finished(self, result):
+        self._update_checking(False)
+        requested, self._changes_requested = self._changes_requested, False
+        if requested and self.isVisible():
+            show_changelog(result, self)
+
+    @Slot(int)
+    def _disconnect_updates(self, result):
+        self.update_operation.unbind()
+        self._changes_requested = False
+        for connection in self._update_connections:
+            QObject.disconnect(connection)
+        self._update_connections.clear()
 
     def _update_language_hint(self):
         self.language_restart_hint.setVisible(self.language_combo.currentData() != current_ui_language())
@@ -292,7 +474,6 @@ class SettingsDialog(QDialog):
             self.auto_find_buttons[kind].setVisible(empty)
             self.status_rows[kind].setStretch(0, 0 if empty else 1)
             self.status_rows[kind].setStretch(2, 1 if empty else 0)
-            # Keep the short prompt/failure and its action on one compact line.
             self.status_labels[kind].setWordWrap(not empty)
             if empty:
                 message = QCoreApplication.translate("settings_dialog", "Путь не указан") + " ·"
@@ -334,7 +515,8 @@ class SettingsDialog(QDialog):
                     raise ValueError(QCoreApplication.translate("settings_dialog", "Путь должен указывать на папку: {0}").format(path))
             self.settings.save(*paths, self.settings.view_mode,
                                workshop=workshop.expanduser().resolve() if workshop is not None else None,
-                               ui_language=self.language_combo.currentData())
+                               ui_language=self.language_combo.currentData(),
+                               auto_check_updates=self.auto_updates.isChecked())
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, QCoreApplication.translate("settings_dialog", "Не удалось сохранить настройки"), str(error))
             return

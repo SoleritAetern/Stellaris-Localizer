@@ -10,6 +10,10 @@ def current_ui_language():
     return getattr(QCoreApplication.instance(), "_ui_language", "ru")
 
 
+def language_display_name(language):
+    return language.english_name if current_ui_language() == "en" else language.name
+
+
 def initialize_ui_language(app, language):
     """Install the optional English catalog before creating any windows.
 

@@ -4,11 +4,95 @@ from PySide6.QtCore import QCoreApplication
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
 from PySide6.QtCore import QIODevice, QSaveFile, QStandardPaths
+
+from .languages import DEFAULT_TARGET_LANGUAGE, is_valid_target_language
+
+
+_PROJECT_JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\],:]|[^\s{}\[\],:"]+')
+
+
+def _project_metadata_tokens(stream):
+    """Stream JSON tokens without building translation/revision objects."""
+    for line in stream:
+        end = 0
+        for match in _PROJECT_JSON_TOKEN.finditer(line):
+            if line[end:match.start()].strip():
+                raise ValueError("Invalid project JSON")
+            yield match.group()
+            end = match.end()
+        if line[end:].strip():
+            raise ValueError("Invalid project JSON")
+
+
+def _skip_project_metadata_value(tokens, first):
+    if first not in ("{", "["):
+        json.loads(first)
+        return
+    closing = {"{": "}", "[": "]"}
+    stack = [closing[first]]
+    while stack:
+        token = next(tokens)
+        if token in closing:
+            stack.append(closing[token])
+        elif token in ("}", "]") and token != stack.pop():
+            raise ValueError("Invalid project JSON")
+
+
+def project_target_language(file_path):
+    """Read only language metadata; never load a Project or its source files.
+
+    Manifests put scalar metadata before paths, entries and revision data.
+    Legacy schemas default to Russian at that payload boundary; do not scan
+    their records merely to establish the absence of target_language. An
+    explicit language in the header is still validated against the registry.
+    """
+    try:
+        with Path(file_path).open(encoding="utf-8-sig") as stream:
+            tokens = _project_metadata_tokens(stream)
+            if next(tokens) != "{":
+                return None
+            metadata = {}
+            token = next(tokens)
+            while token != "}":
+                key = json.loads(token)
+                if not isinstance(key, str) or next(tokens) != ":":
+                    return None
+                value = next(tokens)
+                if key in ("schema_version", "target_language"):
+                    metadata[key] = json.loads(value)
+                    if "schema_version" in metadata:
+                        schema = metadata["schema_version"]
+                        if type(schema) is not int or schema not in (1, 2, 3):
+                            return None
+                elif metadata.get("schema_version") in (1, 2) and value in ("{", "["):
+                    return DEFAULT_TARGET_LANGUAGE
+                else:
+                    _skip_project_metadata_value(tokens, value)
+                token = next(tokens)
+                if token not in ("}", ","):
+                    return None
+                if "schema_version" in metadata and "target_language" in metadata:
+                    language = metadata["target_language"]
+                    return language if is_valid_target_language(language) else None
+                if token == "}":
+                    break
+                token = next(tokens)
+                if token == "}":
+                    return None
+            if next(tokens, None) is not None:
+                return None
+            schema = metadata.get("schema_version")
+            if type(schema) is int and schema in (1, 2) and "target_language" not in metadata:
+                return DEFAULT_TARGET_LANGUAGE
+    except (OSError, ValueError, TypeError, StopIteration, RecursionError):
+        pass
+    return None
 
 
 class RecentProjectsError(ValueError):

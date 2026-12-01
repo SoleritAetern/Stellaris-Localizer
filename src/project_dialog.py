@@ -13,22 +13,24 @@ from src.mod_discovery import LOCAL, WORKSHOP
 from src.compound_control import CompoundControl
 from src.recent_projects import RecentProjects, path_identity
 from src.translation_ownership import TranslationOwnershipCheck, project_reference
+from src.languages import SOURCE_LANGUAGE, TARGET_LANGUAGES, get_language, get_target_language
+from src.i18n import language_display_name
 from src import theme
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Slot
+from PySide6.QtCore import QPoint, QPointF, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QActionGroup, QPainter, QPen
 
 from PySide6.QtWidgets import (
     QDialog,
     QCheckBox,
     QFileDialog,
-    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QMenu,
     QPushButton,
-    QToolButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -116,53 +118,109 @@ def project_folder_name(name):
     return value
 
 
-class ImmediateHelpButton(QToolButton):
-    """Small tooltip with no platform show/hide delays."""
+class LanguageMenu(QMenu):
+    def mousePressEvent(self, event):
+        opener = self.parentWidget()
+        on_opener = opener.rect().contains(opener.mapFromGlobal(event.globalPosition().toPoint()))
+        if (event.button() == Qt.MouseButton.LeftButton
+                and not self.rect().contains(event.position().toPoint()) and on_opener):
+            # Suppress Qt's outside-popup replay only on this menu's own button.
+            self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+            self.close()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
-    def __init__(self, explanation):
+
+class LanguageMenuButton(QPushButton):
+    languageChanged = Signal(str)
+
+    def __init__(self, languages, current):
         super().__init__()
-        self.setText('?')
-        self.setAutoRaise(True)
-        self.setAccessibleName(explanation)
-        self.preview = QLabel(explanation, self, Qt.WindowType.ToolTip)
-        self.preview.setTextFormat(Qt.TextFormat.PlainText)
-        self.preview.setWordWrap(True)
-        self.preview.setMargin(10)
-        self.preview.setStyleSheet(
-            f"background: {theme.css('surface.popover')}; color: {theme.css('text.primary')}; border: 1px solid {theme.css('border.subtle')};"
-        )
-        self.preview.hide()
+        self.setAutoDefault(False)
+        self.setFixedWidth(52)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self.setStyleSheet("padding: 0 14px 0 4px; border-top-right-radius: 0; border-bottom-right-radius: 0;")
+        self._menu = LanguageMenu(self)
+        self._menu.setObjectName("projectLanguageMenu")
+        self._menu.setStyleSheet(f"""
+            QMenu#projectLanguageMenu {{
+                background: #252B33; color: {theme.css('text.primary')};
+                border: 1px solid #3A444F; border-radius: 5px; padding: 4px;
+                font-family: "Segoe UI"; font-size: 11px;
+            }}
+            QMenu#projectLanguageMenu::item {{
+                min-height: 15px; padding: 4px 8px 4px 6px;
+                border: none; border-left: 2px solid transparent; border-radius: 2px;
+            }}
+            QMenu#projectLanguageMenu::indicator, QMenu#projectLanguageMenu::icon {{
+                width: 0; height: 0; margin: 0; padding: 0; image: none;
+            }}
+            QMenu#projectLanguageMenu::item:checked {{ background: #303946; border-left-color: #71869A; }}
+            QMenu#projectLanguageMenu::item:selected {{ background: #2D3540; }}
+            QMenu#projectLanguageMenu::item:checked:selected {{ background: #35414D; border-left-color: #71869A; }}
+        """)
+        group = QActionGroup(self._menu)
+        group.setExclusive(True)
+        self._language_actions = {}
+        self.language = None
+        for language in languages:
+            action = self._menu.addAction(language_display_name(language))
+            action.setCheckable(True)
+            group.addAction(action)
+            action.triggered.connect(lambda checked=False, identifier=language.id: self.set_language(identifier))
+            self._language_actions[language.id] = action
+        self.set_language(current)
+        self.clicked.connect(self._show_menu)
 
-    def enterEvent(self, event):
-        super().enterEvent(event)
+    def set_language(self, identifier):
+        language = get_language(identifier)
+        if identifier not in self._language_actions:
+            raise ValueError("Language is not available in this selector")
+        if identifier != self.language:
+            self.language = identifier
+            self.setText(language.short_label)
+            self.setAccessibleName(self._language_actions[identifier].text())
+            self._language_actions[identifier].setChecked(True)
+            self.languageChanged.emit(identifier)
+
+    def _show_menu(self):
+        if self._menu.isVisible():
+            self._menu.close()
+            return
         bounds = self.screen().availableGeometry()
-        self.preview.setFixedWidth(min(380, bounds.width()))
-        self.preview.adjustSize()
-        point = self.mapToGlobal(QPoint(0, self.height() + 4))
-        if point.y() + self.preview.height() > bounds.bottom():
-            point.setY(self.mapToGlobal(QPoint(0, 0)).y() - self.preview.height() - 4)
-        point.setX(max(bounds.left(), min(point.x(), bounds.right() - self.preview.width() + 1)))
-        point.setY(max(bounds.top(), point.y()))
-        self.preview.move(point)
-        self.preview.show()
+        self._menu.ensurePolished()
+        self._menu.setMinimumWidth(0)
+        self._menu.setMaximumWidth(bounds.width())
+        width = min(self._menu.sizeHint().width(), bounds.width())
+        height = min(self._menu.sizeHint().height(), bounds.height())
+        self._menu.setFixedWidth(width)
+        below = self.mapToGlobal(QPoint(self.width() // 2, self.height()))
+        x = max(bounds.left(), min(below.x() - width // 2, bounds.right() + 1 - width))
+        y = below.y()
+        if y + height > bounds.bottom() + 1:
+            y = max(bounds.top(), self.mapToGlobal(QPoint()).y() - height)
+        self._menu.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, False)
+        self._menu.popup(QPoint(x, y))
 
-    def event(self, event):
-        if event.type() in (QEvent.Type.Leave, QEvent.Type.Hide, QEvent.Type.MouseButtonPress):
-            if hasattr(self, 'preview'):
-                self.preview.hide()
-        return super().event(event)
+    def mousePressEvent(self, event):
+        # Also handle presses delivered directly instead of replayed by Qt.
+        if event.button() == Qt.MouseButton.LeftButton and self._menu.isVisible():
+            self._menu.close()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
-
-def help_label(text, explanation):
-    widget = QWidget()
-    layout = QHBoxLayout(widget)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(5)
-    layout.addWidget(QLabel(text))
-    button = ImmediateHelpButton(explanation)
-    layout.addWidget(button)
-    layout.addStretch()
-    return widget
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(theme.color("icon.default" if self.isEnabled() else "icon.disabled"),
+                            1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        x, y = self.width() - 10, self.height() / 2
+        painter.drawLine(QPointF(x - 3, y - 1.5), QPointF(x, y + 1.5))
+        painter.drawLine(QPointF(x, y + 1.5), QPointF(x + 3, y - 1.5))
+        painter.end()
 
 
 class ProjectDialog(QDialog):
@@ -183,6 +241,7 @@ class ProjectDialog(QDialog):
         self.ownership_check.finished.connect(self._ownership_finished)
         self.finished.connect(self.ownership_check.stop)
         self.settings = settings if settings is not None else AppSettings()
+        self.target_language = self.settings.last_target_language
         self.parent_directory = self.settings.projects_directory
         self._name_edited = False
         self.setWindowTitle(QCoreApplication.translate("project_dialog", "Новый проект — Stellaris Localizer"))
@@ -197,19 +256,27 @@ class ProjectDialog(QDialog):
         self.change_location = QPushButton(QCoreApplication.translate("project_dialog", "Изменить расположение…"))
         self.change_location.setFlat(True)
         self.change_location.clicked.connect(self.choose_parent_directory)
-        self.mod_catalog = ModCatalog(self)
+        self.mod_catalog = ModCatalog(self, target_language=self.target_language)
         self.finished.connect(self.mod_catalog.stop)
         self.source_mod_root = ModSelector(self.settings.mods_directory, settings=self.settings,
-                                          catalog=self.mod_catalog, language="english", compound=True,
-                                          source_kind=WORKSHOP)
-        self.old_en = FolderRow(QCoreApplication.translate("project_dialog", "Необязательно: папка английской локализации для первого сравнения"), compound=True)
+                                          catalog=self.mod_catalog, language=SOURCE_LANGUAGE, compound=True,
+                                          source_kind=WORKSHOP, english_folders=True)
+        self.finished.connect(self.source_mod_root.status.stop)
+        self.old_en = FolderRow(QCoreApplication.translate("project_dialog", "Папка локализации предыдущей версии"), compound=True)
         self.old_en_status = PreviousEnglishStatus(self.old_en.line_edit, self)
         self.finished.connect(self.old_en_status.stop)
         self.translation_folder = ModSelector(self.settings.mods_directory, settings=self.settings,
-                                             catalog=self.mod_catalog, compound=True, source_kind=LOCAL)
+                                             catalog=self.mod_catalog, language=self.target_language,
+                                             compound=True, source_kind=LOCAL)
+        self.target_language_button = LanguageMenuButton(TARGET_LANGUAGES, self.target_language)
+        self.source_language_button = LanguageMenuButton((get_language(SOURCE_LANGUAGE),), SOURCE_LANGUAGE)
+        for selector, button in ((self.translation_folder, self.target_language_button),
+                                 (self.source_mod_root, self.source_language_button)):
+            selector.control.layout().insertWidget(1, button)
+        self.target_language_button.languageChanged.connect(self._target_language_changed)
         self.no_translation = QCheckBox(QCoreApplication.translate("project_dialog", "Перевод ещё не создан"))
         self.no_translation.setToolTip(
-            QCoreApplication.translate("project_dialog", "Используйте этот вариант, если отдельный русский мод ещё не создан.\nПеревод будет храниться внутри проекта.\nПапку мода можно выбрать позже при загрузке перевода."))
+            QCoreApplication.translate("project_dialog", "Используйте этот вариант, если отдельный мод перевода ещё не создан.\nПеревод будет храниться внутри проекта.\nПапку мода можно выбрать позже при загрузке перевода."))
         self.no_translation.toggled.connect(self._translation_mode_changed)
         self.translation_folder.selectionChanged.connect(self._suggest_name)
         self.translation_folder.selectionChanged.connect(self._check_translation)
@@ -218,10 +285,18 @@ class ProjectDialog(QDialog):
         form = QVBoxLayout()
         form.setSpacing(10)
 
+        def field_label(title, explanation):
+            label = HoverHelpLabel(title, explanation)
+            label.preview.setStyleSheet(
+                f"background: {theme.css('surface.hover')}; color: {theme.css('text.primary')}; "
+                f"border: 1px solid {theme.css('border.hover')}; border-radius: 4px;"
+            )
+            return label
+
         def block(title, explanation, *widgets):
             group = QVBoxLayout()
             group.setSpacing(4)
-            group.addWidget(HoverHelpLabel(title, explanation), 0, Qt.AlignmentFlag.AlignLeft)
+            group.addWidget(field_label(title, explanation), 0, Qt.AlignmentFlag.AlignLeft)
             for widget in widgets:
                 group.addWidget(widget)
             form.addLayout(group)
@@ -246,17 +321,17 @@ class ProjectDialog(QDialog):
         ownership_layout.addLayout(ownership_actions)
         self.ownership_panel.hide()
         block(QCoreApplication.translate("project_dialog", "Перевод"),
-              QCoreApplication.translate("project_dialog", "Выберите мод перевода из списка или найдите его папку вручную.\nЕсли перевод ещё не создан, отметьте «Перевод ещё не создан»."),
+              QCoreApplication.translate("project_dialog", "Выберите перевод или найдите его самостоятельно. Если перевода ещё нет, отметьте «Перевод ещё не создан»."),
               self.translation_folder, self.ownership_panel, self.no_translation)
         block(QCoreApplication.translate("project_dialog", "Исходный мод"),
               QCoreApplication.translate("project_dialog", "Выберите исходный мод из списка или найдите его папку вручную."),
               self.source_mod_root)
-        block(QCoreApplication.translate("project_dialog", "Предыдущая английская локализация    необязательно"),
-              QCoreApplication.translate("project_dialog", "Укажите папку предыдущей версии мода или её папку localisation.\nЭто позволит сразу увидеть изменения относительно прошлой версии.\nДальше история источника будет сохраняться автоматически."),
+        block(QCoreApplication.translate("project_dialog", "Предыдущая версия локализации    необязательно"),
+              QCoreApplication.translate("project_dialog", "Выберите локализацию предыдущей версии мода, чтобы сравнить изменения."),
               self.old_en, self.old_en_status)
         name_group = QVBoxLayout()
         name_group.setSpacing(4)
-        name_group.addWidget(HoverHelpLabel(
+        name_group.addWidget(field_label(
             QCoreApplication.translate("project_dialog", "Название проекта"),
             QCoreApplication.translate("project_dialog", "Название подставляется при выборе мода. Его можно изменить.")),
             0, Qt.AlignmentFlag.AlignLeft)
@@ -270,6 +345,9 @@ class ProjectDialog(QDialog):
         self.create_button = QPushButton(QCoreApplication.translate("project_dialog", "Создать проект"))
         self.create_button.setProperty('role', 'primary')
         self.create_button.clicked.connect(self.accept_project)
+        self.source_mod_root.selectionChanged.connect(self.update_location)
+        self.translation_folder.selectionChanged.connect(self.update_location)
+        self.old_en_status.changed.connect(self.update_location)
         self.cancel_button = QPushButton(QCoreApplication.translate("project_dialog", "Отмена"))
         self.cancel_button.clicked.connect(self.reject)
         buttons = QHBoxLayout()
@@ -310,9 +388,23 @@ class ProjectDialog(QDialog):
         self.project_name.setText(name)
 
     def _translation_mode_changed(self, checked):
-        self.translation_folder.setEnabled(not checked)
+        # The language remains selectable when there is no existing translation.
+        for widget in (self.translation_folder.combo, self.translation_folder.browse,
+                       self.translation_folder.setup_hint, self.translation_folder.details,
+                       self.translation_folder.status):
+            widget.setEnabled(not checked)
         self._suggest_name()
         self._check_translation()
+
+    def _target_language_changed(self, identifier):
+        self.target_language = get_target_language(identifier).id
+        self.translation_folder.set_language(self.target_language)
+        self.mod_catalog.set_target_language(self.target_language)
+        self._check_translation()
+        try:
+            self.settings.set_last_target_language(self.target_language)
+        except OSError as error:
+            QMessageBox.warning(self, QCoreApplication.translate("project_dialog", "Не удалось сохранить язык перевода"), str(error))
 
     def _check_translation(self, *, force=False, create=False):
         target = None if self.no_translation.isChecked() else self.translation_folder.path()
@@ -320,7 +412,7 @@ class ProjectDialog(QDialog):
         recent_paths = tuple(entry["path"] for entry in self.recents.entries)
         if self.active_project_path is not None:
             recent_paths = (str(self.active_project_path), *recent_paths)
-        key = (str(target), roots, recent_paths)
+        key = (str(target), roots, recent_paths, self.target_language)
         if not force and key == self._ownership_key:
             return
         self._ownership_key = key
@@ -330,7 +422,7 @@ class ProjectDialog(QDialog):
             self._ownership = {"state": "free"}
         else:
             self._ownership = {"state": "checking"}
-            self.ownership_check.start(target, recent_paths, roots)
+            self.ownership_check.start(target, recent_paths, roots, target_language=self.target_language)
         self._render_ownership()
 
     def _ownership_finished(self, result):
@@ -422,8 +514,13 @@ class ProjectDialog(QDialog):
             self.create_button.setEnabled(False)
             return
         self.location_label.setText(QCoreApplication.translate("project_dialog", "Проект будет создан: {0}").format(folder))
-        self.create_button.setEnabled(bool(self.project_name.text().strip()) and self._creation_job is None
-                                      and self._ownership["state"] == "free")
+        self.create_button.setEnabled(self._can_create())
+
+    def _can_create(self):
+        return (bool(self.project_name.text().strip()) and self._creation_job is None
+                and self._ownership["state"] == "free"
+                and self.source_mod_root.status.valid and self.old_en_status.valid
+                and (self.no_translation.isChecked() or self.translation_folder.path() is not None))
 
     def choose_parent_directory(self):
         folder = QFileDialog.getExistingDirectory(self, QCoreApplication.translate("project_dialog", "Папка для проектов"), str(self.parent_directory))
@@ -433,7 +530,7 @@ class ProjectDialog(QDialog):
             self._check_translation(force=True)
 
     def accept_project(self):
-        if self._creation_job is not None:
+        if not self._can_create():
             return
         if not self.no_translation.isChecked() and self.translation_folder.path() is not None:
             self._check_translation(force=True, create=True)
@@ -441,14 +538,17 @@ class ProjectDialog(QDialog):
         self._create_project()
 
     def _create_project(self):
+        # Ownership checks can finish after another form field was changed.
+        if not self._can_create():
+            return
         source_mod_root = self.source_mod_root.path()
         translation_root = None if self.no_translation.isChecked() else self.translation_folder.path()
         if source_mod_root is None or not self.project_name.text().strip():
             QMessageBox.warning(self, QCoreApplication.translate("project_dialog", "Не заполнены поля"), QCoreApplication.translate("project_dialog", "Укажите название проекта и корневую папку исходного мода."))
             return
         if not self.no_translation.isChecked() and (translation_root is None or not translation_root.is_dir()):
-            QMessageBox.warning(self, QCoreApplication.translate("project_dialog", "Не выбран русский перевод"),
-                                QCoreApplication.translate("project_dialog", "Выберите существующую папку русского мода или отметьте «Перевод ещё не создан»."))
+            QMessageBox.warning(self, QCoreApplication.translate("project_dialog", "Не выбран мод перевода"),
+                                QCoreApplication.translate("project_dialog", "Выберите существующую папку мода перевода или отметьте «Перевод ещё не создан»."))
             return
         try:
             folder = self.proposed_folder()
@@ -457,6 +557,7 @@ class ProjectDialog(QDialog):
             job = ProjectCreationJob(
                 folder, self.project_name.text(), source_mod_root=source_mod_root,
                 old_en=self.old_en.path(), translation_root=translation_root, parent=app,
+                target_language=self.target_language,
             )
         except Exception as error:
             QMessageBox.critical(self, QCoreApplication.translate("project_dialog", "Не удалось создать проект"), str(error))

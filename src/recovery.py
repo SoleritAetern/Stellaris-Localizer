@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QMessageBox
 from .deployment import file_hash
 from .recent_projects import path_identity
 from .translation_baseline import refresh_baseline
+from .confirmation_dialogs import exec_confirmation
 
 
 FIELDS = ("ru_text", "translation_state", "translation_origin", "accepted_source_text",
@@ -153,8 +154,7 @@ class RecoveryWrite(QThread):
         started = time.perf_counter()
         temporary = self.path.with_name(self.path.name + "." + uuid4().hex + ".tmp")
         try:
-            # Python's disk IO/fsync release the GIL. In the pinned PySide build,
-            # QSaveFile.commit held it for ~250 ms on a 15 MB recovery snapshot.
+            # Python disk IO/fsync releases the GIL; QSaveFile.commit can block it.
             with temporary.open("xb") as output:
                 def write(text):
                     output.write(text.encode("utf-8"))
@@ -249,7 +249,7 @@ class RecoverySession(QObject):
         discard = box.addButton(QCoreApplication.translate("recovery", "Не восстанавливать"), QMessageBox.ButtonRole.DestructiveRole)
         box.setDefaultButton(restore)
         box.setEscapeButton(discard)
-        box.exec()
+        exec_confirmation(box)
         if box.clickedButton() is restore:
             try:
                 # The confirmation can stay open while an external writer saves.
@@ -356,7 +356,7 @@ class RecoverySession(QObject):
         if job.published:
             self.written_generation = job.snapshot.generation
         if job.error:
-            self.last_entries = None  # Retry at the next periodic tick.
+            self.last_entries = None
             if not self.closed and self.window is not None:
                 self.window.statusBar().showMessage(
                     QCoreApplication.translate("recovery", "Не удалось записать аварийную копию: {0}").format(job.error), 15000)
@@ -377,15 +377,27 @@ class RecoverySession(QObject):
     def saved(self):
         if self.closed:
             return
-        # Save has committed all active drafts. No Project serialization here.
-        for identity in self.changed:
-            self.baseline[identity] = user_state(self.rows[identity])
-        self.changed.clear()
+        # Observers may already have edited/undone rows after serialization.
+        # FileDirtyTracker's frozen payload is the committed state, not live RU.
+        committed = self.project._saved_entry_states
+        if committed is None:
+            raise ValueError("Missing committed user state for Recovery")
+        self.baseline = {identity: values[:-1] for identity, (_, values) in committed.items()
+                         if identity in self.rows}
+        self.changed = {identity: user_state(self.rows[identity]) for identity, baseline in self.baseline.items()
+                        if user_state(self.rows[identity]) != baseline}
         self.base_hash = self.project._saved_fingerprint
         self.restored = False
-        self.last_entries = ()
+        self.last_entries = None
         if self.enabled:
-            self.remove()
+            # Invalidate an old writer without deleting the only checkpoint of
+            # newer edits. Replace it atomically, or remove it only when empty.
+            self.gate.invalidate(self.path, remove=False)
+            if self.capture():
+                self.checkpoint()
+            else:
+                self.gate.invalidate(self.path, remove=True)
+                self.last_entries = ()
 
     def finish(self, *, discard=False):
         if self.closed:

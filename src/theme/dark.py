@@ -24,6 +24,9 @@ _COLORS = {
     'text.secondary': '#A4AFBB',
     'text.disabled': '#626C76',
     'text.placeholder': '#909BA7',
+    'tooltip.bg': '#252B33',
+    'tooltip.fg': '#DCE3EB',
+    'tooltip.border': '#3A444F',
     'help.label': '#8BA6BF',
     'help.label_hover': '#A5BCD1',
     'border.subtle': '#2A3037',
@@ -45,6 +48,7 @@ _COLORS = {
     'action.danger.bg': '#754C53',
     'action.danger.hover': '#81515A',
     'action.danger.fg': '#E2DADD',
+    'action.danger.text': '#BB9296',
     'action.row_hover': '#272D34',
     'icon.default': '#959FAA',
     'icon.hover': '#D6DCE3',
@@ -57,6 +61,7 @@ _COLORS = {
     'status.warning_icon': '#C4AF85',
     'status.disabled_entry': '#718493',
     'row.file': '#87939F',
+    'row.key': '#B8C5D4',
     'row.source': '#B3BEC9',
     'row.label': '#87939F',
     'row.action': '#7C8895',
@@ -78,8 +83,10 @@ _COLORS = {
     'diff.inline.removed': '#BB9296',
     'diff.inline.added.bg': '#25372F',
     'diff.inline.removed.bg': '#392B31',
-    'diff.detail.added': '#92B79F',
-    'diff.detail.removed': '#CD9297',
+    'diff.detail.added': '#B1CDBB',
+    'diff.detail.removed': '#DBB1B6',
+    'diff.detail.added.bg': '#253B33',
+    'diff.detail.removed.bg': '#422C33',
     'diff.preview.equal': '#D6DCE3',
     'diff.preview.added.bg': '#253B33',
     'diff.preview.added.fg': '#B1CDBB',
@@ -108,7 +115,7 @@ _COLORS = {
     'card.border': '#2A3037',
     'card.selected_border': '#55799E',
 }
-# Derived surface colors keep the existing blending behavior in the palette.
+# Derived surface colors.
 _COLORS.update({
     "editor.current_line.bg": _blend(_COLORS["surface.window"], _COLORS["surface.control"], .6),
     "card.bg": _COLORS["surface.control"],

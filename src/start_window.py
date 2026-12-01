@@ -3,15 +3,19 @@ from PySide6.QtCore import QCoreApplication
 from pathlib import Path
 from math import cos, sin, pi
 
-from PySide6.QtCore import QRect, QRectF, QSize, Qt, Signal, QUrl
-from PySide6.QtGui import QFont, QFontMetrics, QPainter, QPainterPath, QDesktopServices, QIcon, QPixmap, QPen
+from PySide6.QtCore import QEvent, QPoint, QPersistentModelIndex, QRect, QRectF, QSize, Qt, QTimer, Signal, QUrl
+from PySide6.QtGui import QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QDesktopServices, QIcon, QPixmap, QPen
 from PySide6.QtWidgets import (
     QWidget, QLabel, QListWidget, QListWidgetItem, QPushButton,
-    QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMenu, QStyledItemDelegate, QStyle, QMessageBox, QToolButton, QButtonGroup, QListView,
+    QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMenu, QStyledItemDelegate, QStyle, QStyleOptionViewItem, QMessageBox, QToolButton, QButtonGroup, QListView,
 )
 
-from src.recent_projects import is_available
+from src.callout_tooltip import show_tooltip, hide_tooltip, show_item_tooltip
+from src.recent_projects import is_available, project_target_language
+from src.languages import get_target_language
+from src.i18n import language_display_name
 from src import theme
+from src.confirmation_dialogs import exec_confirmation
 from src.project_thumbnails import ProjectThumbnails, paint_cover
 from src.app_settings import AppSettings
 from src.app_info import display_version
@@ -19,9 +23,11 @@ from src.i18n import current_ui_language
 from src import app_actions, app_info
 from src.icon_buttons import HoverIconButton
 from src.resources import themed_svg_icon
+from src.update_ui import UpdateNotice
 
 
 PROJECT_DETAILS_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+PROJECT_LANGUAGE_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 
 
 def toolbar_icon(kind):
@@ -90,6 +96,28 @@ class RecentProjectDelegate(QStyledItemDelegate):
         left = rect.left() + (10 if self.parent().grid_mode else 110)
         return QRect(left, rect.bottom() - 24, min(224, rect.right() - left - 10), 20)
 
+    def panel_rects(self, rect):
+        card = rect.adjusted(0, 1, -1, -1)
+        image = (QRect(card.left() + 1, card.top() + 1, card.width() - 2, round(card.width() * 9 / 16))
+                 if self.parent().grid_mode else QRect(card.left() + 8, card.top() + 8, 90, card.height() - 16))
+        return card, image
+
+    def language_badge(self, option, index):
+        language_id = index.data(PROJECT_LANGUAGE_ROLE)
+        if language_id is None:
+            return None
+        language = get_target_language(language_id)
+        font = self.fonts(option)[1]
+        font.setBold(True)
+        metrics = QFontMetrics(font)
+        width, height = metrics.horizontalAdvance(language.short_label) + 12, metrics.height() + 4
+        card, image = self.panel_rects(option.rect)
+        if self.parent().grid_mode:
+            rect = QRect(image.right() - 6 - width + 1, image.top() + 6, width, height)
+        else:
+            rect = QRect(card.right() - 12 - width + 1, card.top() + 8, width, height)
+        return rect, font, language
+
     def paint(self, painter, option, index):
         details = index.data(PROJECT_DETAILS_ROLE)
         if details is None:
@@ -106,13 +134,11 @@ class RecentProjectDelegate(QStyledItemDelegate):
         try:
             painter.setClipRect(option.rect)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            card = option.rect.adjusted(0, 1, -1, -1)
+            card, image_rect = self.panel_rects(option.rect)
             painter.setPen(border)
             painter.setBrush(background)
             painter.drawRoundedRect(QRectF(card).adjusted(0.5, 0.5, -0.5, -0.5), theme.RADIUS, theme.RADIUS)
             grid = self.parent().grid_mode
-            image_rect = (QRect(card.left() + 1, card.top() + 1, card.width() - 2, round(card.width() * 9 / 16))
-                          if grid else QRect(card.left() + 8, card.top() + 8, 90, card.height() - 16))
             painter.save()
             clip = QPainterPath()
             clip.addRoundedRect(QRectF(card).adjusted(1, 1, -1, -1), theme.RADIUS, theme.RADIUS)
@@ -121,12 +147,23 @@ class RecentProjectDelegate(QStyledItemDelegate):
                 painter.setOpacity(0.45)
             paint_cover(painter, image_rect, self.thumbnails.image(index.data(Qt.ItemDataRole.UserRole), path))
             painter.restore()
+            badge = self.language_badge(option, index)
+            if badge is not None:
+                badge_rect, badge_font, language = badge
+                painter.setPen(theme.color('border.hover'))
+                painter.setBrush(theme.color('surface.selected'))
+                painter.drawRoundedRect(QRectF(badge_rect).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
+                painter.setFont(badge_font)
+                painter.setPen(theme.color('text.primary'))
+                painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, language.short_label)
             title_font, path_font = self.fonts(option)
             title_metrics = QFontMetrics(title_font)
             path_metrics = QFontMetrics(path_font)
             text_left = card.left() + 10 if grid else image_rect.right() + 12
             text_top = image_rect.bottom() + 7 if grid else card.top() + 8
             text_width = max(0, card.right() - text_left - 12)
+            if not grid and badge is not None:
+                text_width = max(0, badge[0].left() - 8 - text_left)
             title_rect = QRect(text_left, text_top, text_width, title_metrics.height())
             path_rect = QRect(title_rect.left(), title_rect.bottom() + 4, text_width, path_metrics.height())
             title = name
@@ -153,17 +190,111 @@ class RecentProjectList(QListWidget):
     def __init__(self):
         super().__init__()
         self.grid_mode = True
+        self.setProperty("tooltipPlacement", "right")
         self.card_width = 244
         self._locate_pressed = None
+        self._language_hover = QPersistentModelIndex()
+        self._language_tip_window = None
+        self._language_tip_timer = QTimer(self)
+        self._language_tip_timer.setSingleShot(True)
+        self._language_tip_timer.setInterval(350)
+        self._language_tip_timer.timeout.connect(self._show_language_tip)
         self.setItemDelegate(RecentProjectDelegate(self))
         self.setUniformItemSizes(False)
         self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.viewport().setProperty("_calloutTooltipManual", True)
         self.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setStyleSheet("QListWidget { border: none; }")
         self.itemDoubleClicked.connect(self.openRequested.emit)
+        self.model().modelAboutToBeReset.connect(self._hide_language_tip)
+        self.model().rowsAboutToBeRemoved.connect(self._hide_language_tip)
+
+    def _badge_at(self, point):
+        if not self.viewport().rect().contains(point):
+            return None
+        index = self.indexAt(point)
+        if not index.isValid():
+            return None
+        option = QStyleOptionViewItem()
+        option.initFrom(self)
+        option.rect = self.visualRect(index)
+        badge = self.itemDelegate().language_badge(option, index)
+        return (index, badge) if badge is not None and badge[0].contains(point) else None
+
+    def _hide_language_tip(self):
+        self._language_tip_timer.stop()
+        if self._language_hover.isValid():
+            hide_tooltip(self.viewport())
+        self._language_hover = QPersistentModelIndex()
+
+    def _update_language_hover(self, point):
+        hit = self._badge_at(point)
+        if hit is None:
+            self._hide_language_tip()
+        elif self._language_hover != QPersistentModelIndex(hit[0]):
+            self._hide_language_tip()
+            hide_tooltip()
+            self._language_hover = QPersistentModelIndex(hit[0])
+            self._language_tip_timer.start()
+
+    def _show_language_tip(self):
+        if not self.isVisible() or not self.window().isActiveWindow():
+            self._hide_language_tip()
+            return
+        hit = self._badge_at(self.viewport().mapFromGlobal(QCursor.pos()))
+        if hit is None or self._language_hover != QPersistentModelIndex(hit[0]):
+            self._hide_language_tip()
+            return
+        rect, _, language = hit[1]
+        text = QCoreApplication.translate("start_window", "Язык перевода: {0}").format(language_display_name(language))
+        show_tooltip(self.viewport(), text, rect)
+
+    def viewportEvent(self, event):
+        kind = event.type()
+        if kind == QEvent.Type.Enter:
+            self._update_language_hover(self.viewport().mapFromGlobal(QCursor.pos()))
+        elif kind == QEvent.Type.MouseMove:
+            if event.buttons() == Qt.MouseButton.NoButton:
+                self._update_language_hover(event.position().toPoint())
+            else:
+                self._hide_language_tip()
+        elif kind == QEvent.Type.ToolTip and self._badge_at(event.pos()) is not None:
+            self._update_language_hover(event.pos())
+            return True  # Suppress the standard item/path tooltip only over badges.
+        elif kind in (QEvent.Type.Leave, QEvent.Type.Hide, QEvent.Type.Wheel,
+                      QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            self._hide_language_tip()
+        if kind == QEvent.Type.ToolTip:
+            index = self.indexAt(event.pos())
+            show_item_tooltip(self, index)
+            return True
+        return super().viewportEvent(event)
+
+    def scrollContentsBy(self, dx, dy):
+        self._hide_language_tip()
+        super().scrollContentsBy(dx, dy)
+
+    def showEvent(self, event):
+        if self._language_tip_window is None:
+            self._language_tip_window = self.window()
+            self._language_tip_window.installEventFilter(self)
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self._hide_language_tip()
+        super().hideEvent(event)
+
+    def eventFilter(self, watched, event):
+        if watched is self._language_tip_window and event.type() in (
+                QEvent.Type.Hide, QEvent.Type.Close, QEvent.Type.WindowDeactivate,
+                QEvent.Type.Move, QEvent.Type.Resize):
+            self._hide_language_tip()
+        return super().eventFilter(watched, event)
 
     def set_display_mode(self, mode):
+        self._hide_language_tip()
         self.grid_mode = mode == "grid"
         self.setViewMode(QListView.ViewMode.IconMode if self.grid_mode else QListView.ViewMode.ListMode)
         self.setMovement(QListView.Movement.Static)
@@ -193,10 +324,12 @@ class RecentProjectList(QListWidget):
             self.setGridSize(QSize())
 
     def resizeEvent(self, event):
+        self._hide_language_tip()
         super().resizeEvent(event)
         self._update_grid()
 
     def keyPressEvent(self, event):
+        self._hide_language_tip()
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             item = self.currentItem()
             if item is not None and item.isSelected() and not event.isAutoRepeat():
@@ -254,6 +387,7 @@ class StartWindow(QWidget):
         self.recents = recents
         self.settings = settings if settings is not None else AppSettings()
         self.setObjectName("startWindow")
+        self.setProperty("tooltipPlacement", "bottom")
         self.setStyleSheet(f"""
             QWidget#startWindow QToolButton {{
                 border: 1px solid transparent; border-radius: 4px;
@@ -339,6 +473,7 @@ class StartWindow(QWidget):
         version.setProperty("role", "muted")
         version.setStyleSheet(f"color: {theme.css('text.disabled')}; font-size: 11px;")
         self.footer = QWidget()
+        self.footer.setProperty("tooltipPlacement", "top")
         footer = QGridLayout(self.footer)
         footer.setContentsMargins(0, 0, 0, 0)
         footer.setHorizontalSpacing(12)
@@ -401,8 +536,9 @@ class StartWindow(QWidget):
             footer.setColumnMinimumWidth(column, side_width)
             footer.setColumnStretch(column, 1)
         layout.addWidget(self.footer)
+        # Keep the status label and the complete footer clear of the overlay.
+        self.update_notice = UpdateNotice(self, bottom_boundaries=(self.message, self.footer))
         self.refresh_language()
-        self.refresh()
 
     def refresh_language(self):
         language = self.settings.ui_language
@@ -430,6 +566,9 @@ class StartWindow(QWidget):
                 QMessageBox.warning(self, QCoreApplication.translate("start_window", "Не удалось сохранить настройки"), str(error))
 
     def refresh(self):
+        # showEvent reads hidden changes; avoid rebuilding the same list twice.
+        if not self.isVisible():
+            return
         self.list.itemDelegate().thumbnails.refresh()
         selected = self.list.currentItem()
         selected_id = selected.data(Qt.ItemDataRole.UserRole) if selected is not None and selected.isSelected() else None
@@ -440,6 +579,7 @@ class StartWindow(QWidget):
             item = QListWidgetItem(f'{entry["name"]}{suffix}\n{entry["path"]}')
             item.setData(Qt.ItemDataRole.UserRole, entry["project_id"])
             item.setData(PROJECT_DETAILS_ROLE, (entry["name"], entry["path"], available))
+            item.setData(PROJECT_LANGUAGE_ROLE, project_target_language(entry["path"]) if available else None)
             item.setToolTip(entry["path"])
             self.list.addItem(item)
             if entry["project_id"] == selected_id:
@@ -452,6 +592,12 @@ class StartWindow(QWidget):
         self.refresh_language()
         self.refresh()
         super().showEvent(event)
+        self.update_notice.reposition()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "update_notice"):
+            self.update_notice.reposition()
 
     def _open_item(self, item):
         self.recentRequested.emit(item.data(Qt.ItemDataRole.UserRole))
@@ -488,7 +634,7 @@ class StartWindow(QWidget):
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(QCoreApplication.translate("start_window", "Удалить проект «{0}»?").format(name))
         box.setInformativeText(
-            QCoreApplication.translate("start_window", "Будет полностью удалена папка:\n{0}\n\nВключая project.slproj, snapshots/revisions, output_ru, ui-state и остальные файлы внутри папки проекта.\n\nЭто действие нельзя отменить.").format(root))
+            QCoreApplication.translate("start_window", "Будет полностью удалена папка:\n{0}\n\nБудут удалены проект, сохранённые исходные файлы, результаты экспорта и все остальные файлы в этой папке.\n\nЭто действие нельзя отменить.").format(root))
         cancel = box.addButton(QCoreApplication.translate("start_window", "Отмена"), QMessageBox.ButtonRole.RejectRole)
         delete = box.addButton(QCoreApplication.translate("start_window", "Удалить проект"), QMessageBox.ButtonRole.DestructiveRole)
         delete.setProperty("role", "danger")
@@ -496,7 +642,7 @@ class StartWindow(QWidget):
         delete.style().polish(delete)
         box.setDefaultButton(cancel)
         box.setEscapeButton(cancel)
-        box.exec()
+        exec_confirmation(box)
         accepted = box.clickedButton() == delete
         box.deleteLater()
         return accepted

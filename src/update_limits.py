@@ -1,0 +1,11 @@
+"""Shared resource limits for update downloads and ZIP preparation (no Qt)."""
+
+from zipfile import ZIP_STORED, ZIP_DEFLATED
+
+MAX_ARCHIVE_BYTES = 1024 ** 3
+MAX_UNPACKED_BYTES = 4 * 1024 ** 3
+MAX_ZIP_ENTRIES = 20_000
+ALLOWED_COMPRESSION = frozenset({ZIP_STORED, ZIP_DEFLATED})
+MAX_CENTRAL_DIRECTORY_BYTES = 16 * 1024 ** 2
+MAX_TREE_PATH_BYTES = 8 * 1024 ** 2
+MAX_PATH_DEPTH = 64

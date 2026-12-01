@@ -5,7 +5,7 @@ from PySide6.QtCore import QCoreApplication, QT_TRANSLATE_NOOP
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QIODevice, QSaveFile, QSignalBlocker, QTimer, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QIODevice, QSaveFile, QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QAbstractItemView, QTreeWidgetItemIterator, QStyle
 
@@ -220,6 +220,8 @@ class UiStateStore:
 
 
 class ProjectUiState(QObject):
+    revealed = Signal()
+
     def __init__(self, window, project):
         super().__init__(window)
         self.window = window
@@ -234,7 +236,22 @@ class ProjectUiState(QObject):
         self._restore_timer = QTimer(self)
         self._restore_timer.setSingleShot(True)
         self._restore_timer.timeout.connect(self._restore_after_paint)
+        self._presentation = None
+        self._reveal_timer = QTimer(self)
+        self._reveal_timer.setSingleShot(True)
+        self._reveal_timer.timeout.connect(self._reveal_after_paint)
         window.workspace_splitter.splitterMoved.connect(self._remember_vertical)
+
+    @property
+    def restoration_pending(self):
+        """Ready only after restoration and the final prepared paint/reveal."""
+        return (self._restore_work_pending or self._presentation is not None
+                or self._reveal_timer.isActive())
+
+    @property
+    def _restore_work_pending(self):
+        return (self._initial_state is not None or self._pending is not None
+                or self._restore_timer.isActive() or self._layout_timer.isActive())
 
     def _remember_vertical(self, *args):
         sizes = self.window.workspace_splitter.sizes()
@@ -277,6 +294,10 @@ class ProjectUiState(QObject):
         }
 
     def save(self):
+        # The transparent opening phase is not a user window configuration.
+        # In particular, an interrupted restore must retain the saved geometry.
+        if self._presentation is not None:
+            return True
         try:
             self.store.save(self.capture())
             return True
@@ -284,8 +305,16 @@ class ProjectUiState(QObject):
             self.window.statusBar().showMessage(QCoreApplication.translate("ui_state", "Не удалось сохранить состояние интерфейса: {0}").format(error), 15000)
             return False
 
-    def show_window(self):
+    def show_window(self, *, defer_reveal=False):
         self._loaded_state = self.store.load()
+        if defer_reveal and self._presentation is None:
+            self._presentation = (self.window.windowOpacity(),
+                                  self.window.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating))
+            # Keep native Show/Paint/layout delivery, without exposing the
+            # temporary glossary or taking focus before the saved view is ready.
+            self.window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.window.setWindowOpacity(0)
+            self.window.installEventFilter(self)
         layout = self._loaded_state.get("layout", {})
         saved = layout.get("window_normal_rect")
         if saved:
@@ -298,7 +327,14 @@ class ProjectUiState(QObject):
                 rect.moveCenter(screen.availableGeometry().center())
         _clamp_window(self.window, rect)
         if layout.get("window_maximized", False):
-            self.window.showMaximized()
+            if self._presentation is not None:
+                # On Windows, WA_ShowWithoutActivating overrides the initial
+                # maximized ShowWindow command. Apply the state once mapped,
+                # still transparent and before restoring layouts/positions.
+                self.window.show()
+                self.window.setWindowState(self.window.windowState() | Qt.WindowState.WindowMaximized)
+            else:
+                self.window.showMaximized()
         else:
             self.window.show()
             # Recheck using real platform decorations once the window is mapped.
@@ -308,6 +344,7 @@ class ProjectUiState(QObject):
         state = self._loaded_state if self._loaded_state is not None else self.store.load()
         self._loaded_state = None
         if not state:
+            self._request_reveal()
             return
         self._initial_state = state
         # The initial system tab can hide the localization viewport entirely.
@@ -315,10 +352,15 @@ class ProjectUiState(QObject):
         self.window.update()
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.Paint and self._initial_state is not None:
-            watched.removeEventFilter(self)
-            # Let the first window paint finish before applying filters.
-            self._restore_timer.start(0)
+        if event.type() == QEvent.Type.Paint:
+            if self._initial_state is not None:
+                if self._presentation is None:
+                    watched.removeEventFilter(self)
+                # Let the first (transparent during opening) paint finish.
+                if not self._restore_timer.isActive():
+                    self._restore_timer.start(0)
+            elif self._presentation is not None and not self._restore_work_pending:
+                self._reveal_timer.start(0)
         return super().eventFilter(watched, event)
 
     def _restore_after_paint(self):
@@ -331,6 +373,24 @@ class ProjectUiState(QObject):
             self.window.statusBar().showMessage(QCoreApplication.translate("ui_state", "Состояние интерфейса восстановлено не полностью: {0}").format(error), 15000)
         finally:
             self._initial_state = None
+            self._request_reveal()
+
+    def _request_reveal(self):
+        if self._presentation is not None:
+            self.window.update()
+
+    def _reveal_after_paint(self):
+        if self._presentation is None or self._restore_work_pending or not self.window.isVisible():
+            return
+        opacity, show_without_activating = self._presentation
+        self._presentation = None
+        self.window.removeEventFilter(self)
+        self.window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, show_without_activating)
+        self.window.setWindowOpacity(opacity)
+        self.window.raise_()
+        self.window.activateWindow()
+        self.window.update()
+        self.revealed.emit()
 
     def _restore(self, state):
         w = self.window
@@ -356,7 +416,13 @@ class ProjectUiState(QObject):
                         i = seen[identity]
                     else:
                         builtin_title = _builtin_tab_title(tab)
-                        i = bar.addTab(QCoreApplication.translate("ui_state", builtin_title) if builtin_title else tab["title"])
+                        if builtin_title:
+                            title = QCoreApplication.translate("ui_state", builtin_title)
+                        elif kind == "normal" and tab["source"] == "mod" and files is not None and len(files) == 1:
+                            title = w.translation_target_path(files[0]).name
+                        else:
+                            title = tab["title"]
+                        i = bar.addTab(title)
                         bar.setTabData(i, {"files": files, "kind": kind, "source": tab["source"],
                                           "position": tab["position"], "source_row": None,
                                           "scroll": None if secondary else 0})
@@ -369,6 +435,7 @@ class ProjectUiState(QObject):
         # not thousands of intermediate rowsRemoved notifications.
         files = (w.tab_bar.tabData(w.tab_bar.currentIndex()) or {}).get("files")
         w.proxy_model.set_filters(mode, set(files) if files is not None else None)
+        mode = w.proxy_model.mode
         w.workspace_tab_changed(w.tab_bar.currentIndex(), restore_position=False)
         for button in w.button_group.buttons():
             button.setChecked(button.property("filter_mode") == mode)
@@ -394,16 +461,19 @@ class ProjectUiState(QObject):
         state, self._pending = self._pending, None
         if state is None:
             return
-        w = self.window
-        w.centralWidget().layout().activate()
-        w.sidebar.splitter.setSizes(state["layout"]["horizontal"])
-        w.sidebar.restore_state(state["sidebar"])
-        w.workspace_splitter.setSizes(self.vertical_sizes)
-        if not w.isMaximized() and not w.isMinimized():
-            _clamp_window(w, w.geometry())
-        for view, bar in ((w.list_view, w.tab_bar), (w.secondary_list_view, w.secondary_tab_bar)):
-            if view is None:
-                continue
-            data = bar.tabData(bar.currentIndex()) or {}
-            if data.get("kind", "normal") == "normal" and data.get("source", "mod") == "mod" and "position" in data:
-                restore_position(view, data["position"], w.entry_rows)
+        try:
+            w = self.window
+            w.centralWidget().layout().activate()
+            w.sidebar.splitter.setSizes(state["layout"]["horizontal"])
+            w.sidebar.restore_state(state["sidebar"])
+            w.workspace_splitter.setSizes(self.vertical_sizes)
+            if not w.isMaximized() and not w.isMinimized():
+                _clamp_window(w, w.geometry())
+            for view, bar in ((w.list_view, w.tab_bar), (w.secondary_list_view, w.secondary_tab_bar)):
+                if view is None:
+                    continue
+                data = bar.tabData(bar.currentIndex()) or {}
+                if data.get("kind", "normal") == "normal" and data.get("source", "mod") == "mod" and "position" in data:
+                    restore_position(view, data["position"], w.entry_rows)
+        finally:
+            self._request_reveal()

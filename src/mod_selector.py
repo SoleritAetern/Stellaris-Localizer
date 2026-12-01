@@ -17,6 +17,8 @@ from src.app_settings import AppSettings
 from src.compound_control import CompoundControl
 from src.mod_catalog import ModCatalog
 from src.mod_discovery import LOCAL, descriptor_name, path_identity
+from src.previous_english_status import PreviousEnglishStatus
+from src.languages import DEFAULT_TARGET_LANGUAGE, SOURCE_LANGUAGE, get_language, get_target_language
 
 
 MOD_INFO_ROLE = int(Qt.ItemDataRole.UserRole) + 1
@@ -24,8 +26,8 @@ CATALOG_ITEM_ROLE = MOD_INFO_ROLE + 1
 
 
 def localisation_summary(info, language):
-    label = "EN" if language == "english" else "RU"
-    count = getattr(info, language) if info is not None else None
+    label = get_language(language).short_label
+    count = info.file_count(language) if info is not None else None
     if count is None:
         return QCoreApplication.translate("mod_selector", "{0}: нет данных").format(label)
     if count == 0:
@@ -38,12 +40,18 @@ def mod_name(root):
     return descriptor_name(root) or Path(root).name
 
 
-def russian_localisation(root):
-    """Use the existing initial-RU discovery rule, without writing to the mod."""
+def translation_localisation(root, target_language=DEFAULT_TARGET_LANGUAGE):
+    """Use the existing mod/localisation boundary for the selected language."""
+    pattern = get_target_language(target_language).file_pattern
     localisation = Path(root) / "localisation"
-    if localisation.is_dir() and any(localisation.rglob("*_l_russian.yml")):
+    if localisation.is_dir() and any(localisation.rglob(pattern)):
         return localisation
     return None
+
+
+def russian_localisation(root):
+    """Compatibility entry point for the existing Russian-only callers."""
+    return translation_localisation(root, DEFAULT_TARGET_LANGUAGE)
 
 
 class HoverHelpLabel(QLabel):
@@ -340,13 +348,17 @@ class ModSelector(QWidget):
     selectionChanged = Signal()
 
     def __init__(self, mods_directory, parent=None, *, current=None, settings=None,
-                 catalog=None, language="russian", compound=False, source_kind=LOCAL):
+                 catalog=None, language="russian", compound=False, source_kind=LOCAL,
+                 english_folders=False):
         super().__init__(parent)
         self.settings = settings if settings is not None else AppSettings()
         self.mods_directory = Path(mods_directory) if mods_directory is not None else None
-        self.language = language
+        self.language = get_language(language).id
+        self.english_folders = english_folders
         self.source_kind = source_kind
-        self.catalog = catalog if catalog is not None else ModCatalog(self)
+        self.catalog = (catalog if catalog is not None else
+                        ModCatalog(self, target_language=(DEFAULT_TARGET_LANGUAGE
+                                                         if language == SOURCE_LANGUAGE else language)))
         self.placeholder = (QCoreApplication.translate("mod_selector", "Выберите исходный мод…") if language == "english"
                             else QCoreApplication.translate("mod_selector", "Выберите мод перевода…"))
         layout = QVBoxLayout(self)
@@ -384,10 +396,13 @@ class ModSelector(QWidget):
         self.details.setWordWrap(True)
         self.details.setProperty("role", "muted")
         layout.addWidget(self.details)
-        self.status = QLabel()
+        self.status = (PreviousEnglishStatus(None, self, required=True)
+                       if english_folders else QLabel())
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        if english_folders:
+            self.status.changed.connect(self.selectionChanged)
         self.combo.currentIndexChanged.connect(self._selected)
         self.browse.clicked.connect(self.choose_manually)
         self.catalog.reset.connect(self._reset)
@@ -406,6 +421,13 @@ class ModSelector(QWidget):
     def reload(self, mods_directory):
         self.mods_directory = Path(mods_directory) if mods_directory is not None else None
         self.catalog.start(self.mods_directory, self.settings.workshop_directory)
+
+    def set_language(self, language):
+        """Update labels before the shared catalog starts a fresh generation."""
+        self.combo.hidePopup()
+        self.language = get_language(language).id
+        self.combo.popup.list.itemDelegate().language = self.language
+        self.status.clear()
 
     def _reset(self):
         self.mods_directory = self.catalog.mods_directory
@@ -464,7 +486,7 @@ class ModSelector(QWidget):
 
         self.combo.hidePopup()
         dialog = SettingsDialog(self.settings, self.window())
-        dialog.tabs.setCurrentIndex(0)  # Existing Paths page.
+        dialog.tabs.setCurrentIndex(0)
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self.reload(self.settings.mods_directory)
@@ -498,7 +520,9 @@ class ModSelector(QWidget):
         self.combo.setCurrentIndex(index)
 
     def choose_manually(self):
-        folder = QFileDialog.getExistingDirectory(self, QCoreApplication.translate("mod_selector", "Выберите корневую папку мода"),
+        title = (QCoreApplication.translate("mod_selector", "Выберите папку мода или локализации") if self.english_folders else
+                 QCoreApplication.translate("mod_selector", "Выберите корневую папку мода"))
+        folder = QFileDialog.getExistingDirectory(self, title,
                                                    str(self.path() or self.mods_directory or ""))
         if folder:
             self.set_path(folder)
@@ -507,6 +531,10 @@ class ModSelector(QWidget):
         path = self.path()
         self.details.setText(f"{self.selected_name()}\n{path}" if path else "")
         self.details.setVisible(path is not None)
+        if self.english_folders:
+            self.status.set_path(str(path) if path is not None else "")
+            self.selectionChanged.emit()
+            return
         success = False
         try:
             if path is None:
@@ -522,7 +550,7 @@ class ModSelector(QWidget):
                     message = QCoreApplication.translate("mod_selector", "Не удалось проверить локализацию выбранного мода")
                 else:
                     message = localisation_summary(info, self.language)
-                    success = self.language == "russian" or bool(info.english)
+                    success = self.language != SOURCE_LANGUAGE or bool(info.english)
         except OSError:
             message = QCoreApplication.translate("mod_selector", "Не удалось прочитать локализацию выбранного мода")
         self.status.setText(message)
@@ -536,13 +564,15 @@ class ModSelector(QWidget):
 
 
 class ModTargetDialog(QDialog):
-    def __init__(self, mods_directory, parent=None, *, current=None, settings=None):
+    def __init__(self, mods_directory, parent=None, *, current=None, settings=None,
+                 target_language=DEFAULT_TARGET_LANGUAGE):
         super().__init__(parent)
-        self.setWindowTitle(QCoreApplication.translate("mod_selector", "Папка русского мода"))
+        self.setWindowTitle(QCoreApplication.translate("mod_selector", "Папка мода перевода"))
         self.resize(650, 220)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(QCoreApplication.translate("mod_selector", "Выберите существующий русский мод для загрузки перевода.")))
-        self.selector = ModSelector(mods_directory, self, current=current, settings=settings)
+        layout.addWidget(QLabel(QCoreApplication.translate("mod_selector", "Выберите существующий мод перевода для загрузки файлов.")))
+        self.selector = ModSelector(mods_directory, self, current=current, settings=settings,
+                                    language=get_target_language(target_language).id)
         self.finished.connect(self.selector.catalog.stop)
         layout.addWidget(self.selector)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -555,6 +585,6 @@ class ModTargetDialog(QDialog):
     def accept(self):
         path = self.selector.path()
         if path is None or not path.is_dir():
-            QMessageBox.warning(self, QCoreApplication.translate("mod_selector", "Папка не выбрана"), QCoreApplication.translate("mod_selector", "Выберите существующую папку русского мода."))
+            QMessageBox.warning(self, QCoreApplication.translate("mod_selector", "Папка не выбрана"), QCoreApplication.translate("mod_selector", "Выберите существующую папку мода перевода."))
             return
         super().accept()

@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from src.exporter import build_russian_localization, build_ru_index_from_rows
+from src.languages import DEFAULT_TARGET_LANGUAGE, get_target_language
 
 MANIFEST_NAME = ".stellaris-localizer-manifest.json"
 
@@ -21,66 +22,68 @@ def file_hash(path):
 
 def target_file(target, relative):
     if not isinstance(relative, str):
-        raise ValueError(QCoreApplication.translate("deployment", "Некорректный путь файла Deploy"))
+        raise ValueError(QCoreApplication.translate("deployment", "Некорректный путь файла для загрузки в мод перевода"))
     path = Path(relative)
     if (not relative or path.is_absolute() or path.drive
             or ".." in path.parts or any(":" in part for part in path.parts)
             or path.as_posix() != relative):
-        raise ValueError(QCoreApplication.translate("deployment", "Некорректный путь файла Deploy"))
+        raise ValueError(QCoreApplication.translate("deployment", "Некорректный путь файла для загрузки в мод перевода"))
     result = target / path
     if not result.resolve().is_relative_to(target.resolve()):
-        raise ValueError(QCoreApplication.translate("deployment", "Файл Deploy выходит за пределы целевой папки"))
+        raise ValueError(QCoreApplication.translate("deployment", "Файл для загрузки находится вне папки мода перевода"))
     for component in (result, *result.parents):
         if component == target:
             break
         if component.is_symlink() or component.is_junction():
-            raise ValueError(QCoreApplication.translate("deployment", "Deploy не изменяет ссылки: {0}").format(component))
+            raise ValueError(QCoreApplication.translate("deployment", "Загрузка в мод перевода не изменяет ссылки на файлы и папки: {0}").format(component))
         if component != result and component.exists() and not component.is_dir():
-            raise ValueError(QCoreApplication.translate("deployment", "Путь Deploy проходит через файл: {0}").format(component))
+            raise ValueError(QCoreApplication.translate("deployment", "Часть пути для загрузки в мод перевода занята файлом: {0}").format(component))
     return result
 
 
-def load_manifest(target, project_id, *, with_kinds=False):
+def load_manifest(target, project_id, *, with_kinds=False, target_language=DEFAULT_TARGET_LANGUAGE):
+    language = get_target_language(target_language)
     manifest = target_file(target, MANIFEST_NAME)
     if not manifest.exists():
         return ({}, {}) if with_kinds else {}
     try:
         document = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError) as error:
-        raise ValueError(QCoreApplication.translate("deployment", "Не удалось прочитать manifest Deploy: {0}").format(error)) from error
+        raise ValueError(QCoreApplication.translate("deployment", "Не удалось прочитать список файлов, управляемых загрузкой в мод перевода: {0}").format(error)) from error
     if not isinstance(document, dict) or document.get("schema_version") != 1:
-        raise ValueError(QCoreApplication.translate("deployment", "Неизвестный формат manifest Deploy"))
+        raise ValueError(QCoreApplication.translate("deployment", "Неизвестный формат списка файлов, управляемых загрузкой в мод перевода"))
     if document.get("project_id") != project_id:
-        raise ValueError(QCoreApplication.translate("deployment", "Целевая папка Deploy управляется другим проектом"))
+        raise ValueError(QCoreApplication.translate("deployment", "Папка мода перевода связана с другим проектом"))
     files = document.get("files")
     if not isinstance(files, dict):
-        raise ValueError(QCoreApplication.translate("deployment", "Некорректный список файлов manifest Deploy"))
+        raise ValueError(QCoreApplication.translate("deployment", "Повреждён список файлов, управляемых загрузкой в мод перевода"))
     kinds = document.get("kinds", {})
     if (not isinstance(kinds, dict) or not kinds.keys() <= files.keys()
             or any(kind not in ("GENERATED", "CUSTOM") for kind in kinds.values())):
-        raise ValueError(QCoreApplication.translate("deployment", "Некорректные типы файлов manifest Deploy"))
+        raise ValueError(QCoreApplication.translate("deployment", "В списке файлов для загрузки неверно указаны типы файлов"))
     identities = set()
     for relative, digest in files.items():
         path = target_file(target, relative)
-        suffix = ".yml" if kinds.get(relative) == "CUSTOM" else "_l_russian.yml"
+        suffix = ".yml" if kinds.get(relative) == "CUSTOM" else language.file_pattern.removeprefix("*")
         if (not relative.endswith(suffix) or not isinstance(digest, str) or len(digest) != 64
                 or any(c not in "0123456789abcdef" for c in digest) or str(path).casefold() in identities):
-            raise ValueError(QCoreApplication.translate("deployment", "Некорректная запись manifest Deploy"))
+            raise ValueError(QCoreApplication.translate("deployment", "Некорректная запись в списке файлов, управляемых загрузкой в мод перевода"))
         identities.add(str(path).casefold())
     return (files, kinds) if with_kinds else files
 
 
 def deploy_localization(source, rows, documents, target, project_id, *, source_prefix="", legacy_target=None,
                         initial_files=None, generated_history=(), custom_files=None, initial_sources=None,
-                        review=None, preserve_custom=None):
+                        review=None, preserve_custom=None, target_language=DEFAULT_TARGET_LANGUAGE):
+    language = get_target_language(target_language)
     if not callable(review):
-        raise ValueError(QCoreApplication.translate("deployment", "Deploy требует подтверждения в окне предварительного просмотра."))
+        raise ValueError(QCoreApplication.translate("deployment", "Подтвердите загрузку в мод перевода в окне предварительного просмотра."))
     target = Path(target).resolve()
-    previous, previous_kinds = load_manifest(target, project_id, with_kinds=True)
+    previous, previous_kinds = load_manifest(target, project_id, with_kinds=True, target_language=language.id)
     manifest_path = target_file(target, MANIFEST_NAME)
     manifest_digest = file_hash(manifest_path) if manifest_path.exists() else None
     if any(not Path(name).is_relative_to("localisation") for name in previous):
-        raise ValueError(QCoreApplication.translate("deployment", "Manifest корня мода содержит файлы вне localisation"))
+        raise ValueError(QCoreApplication.translate("deployment", "Список файлов мода содержит пути вне папки localisation"))
     legacy_manifest = None
     legacy_digest = None
     if legacy_target is not None:
@@ -90,14 +93,15 @@ def deploy_localization(source, rows, documents, target, project_id, *, source_p
             legacy_manifest = (prefix / MANIFEST_NAME).as_posix()
             target_file(target, legacy_manifest)  # Reject links/junctions before migration.
             legacy_digest = file_hash(target / legacy_manifest)
-            legacy_files, legacy_kinds = load_manifest(legacy_target, project_id, with_kinds=True)
+            legacy_files, legacy_kinds = load_manifest(legacy_target, project_id, with_kinds=True,
+                                                     target_language=language.id)
             for relative, digest in legacy_files.items():
                 name = (prefix / relative).as_posix()
                 existing = next((key for key in previous if key.casefold() == name.casefold()), None)
                 if existing is not None:
                     if (previous[existing] != digest or previous_kinds.get(existing, "GENERATED")
                             != legacy_kinds.get(relative, "GENERATED")):
-                        raise ValueError(QCoreApplication.translate("deployment", "Старый и новый manifest Deploy противоречат друг другу"))
+                        raise ValueError(QCoreApplication.translate("deployment", "Прежний и текущий списки файлов для загрузки противоречат друг другу"))
                     name = existing
                 previous[name] = digest
                 previous_kinds[name] = legacy_kinds.get(relative, "GENERATED")
@@ -107,9 +111,10 @@ def deploy_localization(source, rows, documents, target, project_id, *, source_p
     keep_backup = False
     try:
         build_russian_localization(source, build_ru_index_from_rows(rows), staged / "localisation",
-                                   documents=documents, rows=rows, source_prefix=source_prefix)
+                                   documents=documents, rows=rows, source_prefix=source_prefix,
+                                   target_language=language.id)
         current = {path.relative_to(staged).as_posix(): file_hash(path)
-                   for path in sorted(staged.rglob("*_l_russian.yml"))}
+                   for path in sorted(staged.rglob(language.file_pattern))}
         generated = set(current)
         generated_ids = {name.casefold(): name for name in generated}
         kinds = {name: "GENERATED" for name in current}
@@ -117,10 +122,10 @@ def deploy_localization(source, rows, documents, target, project_id, *, source_p
         def stage_custom(files):
             for name, source_file in files.items():
                 if name.casefold() in generated_ids:
-                    raise ValueError(QCoreApplication.translate("deployment", "CUSTOM конфликтует с current GENERATED: {0}").format(name))
+                    raise ValueError(QCoreApplication.translate("deployment", "Пользовательский файл занимает путь, по которому проект создаёт локализацию: {0}. Загрузка остановлена.").format(name))
                 destination = target_file(staged, name)
                 if not Path(name).is_relative_to("localisation") or not name.endswith(".yml"):
-                    raise ValueError(QCoreApplication.translate("deployment", "CUSTOM должен находиться внутри localisation: {0}").format(name))
+                    raise ValueError(QCoreApplication.translate("deployment", "Пользовательский файл должен находиться внутри папки localisation: {0}").format(name))
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source_file, destination)
                 current[name] = file_hash(destination)
@@ -132,11 +137,12 @@ def deploy_localization(source, rows, documents, target, project_id, *, source_p
         current_ids = {name.casefold(): name for name in current}
         for name, kind in previous_kinds.items():
             if kind == "CUSTOM" and kinds.get(current_ids.get(name.casefold())) != "CUSTOM":
-                raise ValueError(QCoreApplication.translate("deployment", "В проекте отсутствует CUSTOM из manifest: {0}. Восстановите проектную копию.").format(name))
+                raise ValueError(QCoreApplication.translate("deployment", "В проекте отсутствует сохранённая копия пользовательского файла: {0}. Восстановите её из резервной копии проекта.").format(name))
         # Canonicalize equivalent Windows paths before calculating stale files.
         previous = {current_ids.get(name.casefold(), name): digest for name, digest in previous.items()}
         owned_ids = {name.casefold() for name in previous}
-        history = {name.casefold() for name in generated_history} | set(generated_ids)
+        history = {name.casefold() for name in generated_history
+                   if name.endswith(language.file_pattern.removeprefix("*"))} | set(generated_ids)
         unmanaged_stale = set()
         for name, digest in (initial_files or {}).items():
             canonical = current_ids.get(name.casefold(), name)
@@ -179,11 +185,10 @@ def deploy_localization(source, rows, documents, target, project_id, *, source_p
                     continue
                 owned = previous_names.get(name.casefold())
                 if owned is not None:
-                    # Reuse ordinary keep/delete/leave decisions for stale
-                    # GENERATED, including those inherited by a takeover.
-                    # This must also hold after cancelling preview/restarting.
+                    # Stale GENERATED files require explicit keep/delete/leave decisions, including
+                    # after takeover.
                     if file_hash(path) != previous[owned]:
-                        raise ValueError(QCoreApplication.translate("deployment", "Файл изменён вне программы; Deploy отменён: {0}").format(owned))
+                        raise ValueError(QCoreApplication.translate("deployment", "Файл изменён другой программой; загрузка в мод перевода отменена: {0}").format(owned))
                     stale_candidates.add(owned)
                     previous.pop(owned)
                 # Prefer the actual target over an older initial snapshot.
@@ -226,7 +231,7 @@ def deploy_localization(source, rows, documents, target, project_id, *, source_p
             selected = set(decision)
         plan["unknown_delete_paths"] = sorted(unknown_delete_paths)
         if not selected <= candidates.keys():
-            raise ValueError(QCoreApplication.translate("deployment", "Некорректный выбор CUSTOM в preview Deploy"))
+            raise ValueError(QCoreApplication.translate("deployment", "Не удалось применить выбранное действие к пользовательскому файлу. Проверьте действия в окне загрузки в мод перевода."))
 
         def validate_unknown_deletion(relative):
             item = unknown_preview[relative]
@@ -246,30 +251,30 @@ def deploy_localization(source, rows, documents, target, project_id, *, source_p
             validate_unknown_deletion(relative)
         if selected:
             if preserve_custom is None:
-                raise ValueError(QCoreApplication.translate("deployment", "Не задано хранилище CUSTOM проекта"))
+                raise ValueError(QCoreApplication.translate("deployment", "Не задана папка для сохранения пользовательских файлов в проекте"))
             stage_custom({name: candidates[name]["path"] for name in selected})
             for name in selected:
                 # Explicit adoption still requires the exact previewed bytes.
                 if current[name] != candidates[name]["sha256"]:
-                    raise ValueError(QCoreApplication.translate("deployment", "Файл изменился после preview: {0}. Повторите Deploy.").format(name))
+                    raise ValueError(QCoreApplication.translate("deployment", "Файл изменился после предварительного просмотра: {0}. Повторите загрузку в мод перевода.").format(name))
                 previous[name] = candidates[name]["sha256"]
         # Dialogs can run a nested event loop: do not trust a manifest changed
         # since the preview. File hashes are checked below immediately before writes.
         if (file_hash(manifest_path) if manifest_path.exists() else None) != manifest_digest:
-            raise ValueError(QCoreApplication.translate("deployment", "Manifest изменился во время preview; повторите Deploy"))
+            raise ValueError(QCoreApplication.translate("deployment", "Список файлов для загрузки изменился во время предварительного просмотра. Повторите загрузку в мод перевода."))
         if legacy_manifest and (not (target / legacy_manifest).is_file()
                                 or file_hash(target / legacy_manifest) != legacy_digest):
-            raise ValueError(QCoreApplication.translate("deployment", "Старый manifest изменился во время preview; повторите Deploy"))
+            raise ValueError(QCoreApplication.translate("deployment", "Прежний список файлов для загрузки изменился во время предварительного просмотра. Повторите загрузку в мод перевода."))
         # Validate every conflict before touching target, including stale files.
         for relative in previous.keys() | current.keys():
             path = target_file(target, relative)
             if path.exists():
                 if not path.is_file():
-                    raise ValueError(QCoreApplication.translate("deployment", "Вместо файла Deploy существует папка: {0}").format(relative))
+                    raise ValueError(QCoreApplication.translate("deployment", "Вместо файла для загрузки в мод перевода найдена папка: {0}").format(relative))
                 if relative not in previous:
-                    raise ValueError(QCoreApplication.translate("deployment", "Deploy не перезаписывает чужой файл: {0}").format(relative))
+                    raise ValueError(QCoreApplication.translate("deployment", "Нельзя перезаписать файл, не управляемый этим проектом: {0}").format(relative))
                 if file_hash(path) != previous[relative]:
-                    raise ValueError(QCoreApplication.translate("deployment", "Файл изменён вне программы; Deploy отменён: {0}").format(relative))
+                    raise ValueError(QCoreApplication.translate("deployment", "Файл изменён другой программой; загрузка в мод перевода отменена: {0}").format(relative))
         if selected:
             # Save only the already verified staged bytes. No target mutation
             # can happen until the project's CUSTOM copies are durable.
@@ -306,7 +311,7 @@ def deploy_localization(source, rows, documents, target, project_id, *, source_p
                                 if relative == legacy_manifest else unknown_preview[relative]["sha256"]
                                 if relative in unknown_delete_paths else previous.get(relative))
                     if not destination.is_file() or expected is None or file_hash(destination) != expected:
-                        raise ValueError(QCoreApplication.translate("deployment", "Файл изменился перед записью; Deploy отменён: {0}").format(relative))
+                        raise ValueError(QCoreApplication.translate("deployment", "Файл изменился перед записью; загрузка в мод перевода отменена: {0}").format(relative))
                     saved = backup / relative
                     saved.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(destination, saved)
@@ -317,7 +322,8 @@ def deploy_localization(source, rows, documents, target, project_id, *, source_p
                     source_file = next_manifest if relative == MANIFEST_NAME else staged / relative
                     os.replace(source_file, destination)
                     written.append(destination)
-        except Exception:
+        except BaseException:
+            # Interruptions must also roll back before finally removes backups.
             try:
                 for path in reversed(written):
                     path.unlink()
@@ -325,14 +331,14 @@ def deploy_localization(source, rows, documents, target, project_id, *, source_p
                     os.replace(saved, destination)
                 for path in reversed(created_dirs):
                     path.rmdir()
-            except Exception as error:
+            except BaseException as error:
                 keep_backup = True
-                raise OSError(QCoreApplication.translate("deployment", "Не удалось завершить откат Deploy. Резервные файлы сохранены: {0}").format(temporary)) from error
+                raise OSError(QCoreApplication.translate("deployment", "Не удалось восстановить прежние файлы мода перевода. Резервные файлы сохранены: {0}").format(temporary)) from error
             raise
         return {"files": len(current), "deleted": deleted, "target": target,
                 "custom": sum(kind == "CUSTOM" for kind in kinds.values())}
     finally:
         if not keep_backup:
             if temporary.parent != target.parent or not temporary.name.startswith(".sl-deploy-"):
-                raise OSError(QCoreApplication.translate("deployment", "Некорректная временная папка Deploy"))
+                raise OSError(QCoreApplication.translate("deployment", "Некорректная временная папка для загрузки в мод перевода"))
             shutil.rmtree(temporary)

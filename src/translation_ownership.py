@@ -10,6 +10,7 @@ from uuid import UUID
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from .deployment import MANIFEST_NAME, load_manifest, target_file
+from .languages import DEFAULT_TARGET_LANGUAGE, get_target_language
 from .paths import legacy_localisation_root
 from .project import Project
 from .recent_projects import path_identity
@@ -33,9 +34,11 @@ def project_reference(file):
             "name": document["name"], "target": target}
 
 
-def inspect_ownership(target, recent_paths, project_roots, cancelled, *, manifest_owner_only=False):
+def inspect_ownership(target, recent_paths, project_roots, cancelled, *, manifest_owner_only=False,
+                      target_language=DEFAULT_TARGET_LANGUAGE):
     """Inspect known files and one directory level, never crawl project contents."""
     try:
+        language = get_target_language(target_language)
         target = Path(target).resolve()
         identity = path_identity(target)
         candidates = list(recent_paths)
@@ -92,7 +95,7 @@ def inspect_ownership(target, recent_paths, project_roots, cancelled, *, manifes
             owner_id = document["project_id"]
             UUID(owner_id)
             # Reuse Deploy's validation only when no current binding was found.
-            load_manifest(target, owner_id)
+            load_manifest(target, owner_id, target_language=language.id)
             owners = [reference for reference in references
                       if UUID(reference["project_id"]) == UUID(owner_id)]
             if cancelled():
@@ -135,7 +138,8 @@ class TranslationOwnershipCheck(QObject):
             self._future.cancel()
         self._future = None
 
-    def start(self, target, recent_paths, project_roots):
+    def start(self, target, recent_paths, project_roots, *, target_language=DEFAULT_TARGET_LANGUAGE):
+        language = get_target_language(target_language).id
         self.cancel()
         if self._lifetime.is_set():
             return
@@ -143,7 +147,7 @@ class TranslationOwnershipCheck(QObject):
         cancel, lifetime = self._cancel, self._lifetime
         self._future = self._executor.submit(
             inspect_ownership, target, tuple(recent_paths), tuple(project_roots),
-            lambda: cancel.is_set() or lifetime.is_set())
+            lambda: cancel.is_set() or lifetime.is_set(), target_language=language)
         self._poll.start()
 
     def _collect(self):

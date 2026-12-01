@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QDialog, QFrame, QTextBrowser, QVBoxLayout
 
 from src import theme
 from src.resources import asset_path
+from src.i18n import current_ui_language
 
 
 class GuideDialog(QDialog):
@@ -33,7 +34,7 @@ class GuideDialog(QDialog):
             f"code, pre {{ background-color: {theme.css('surface.control')}; font-family: Consolas; }} "
             "p, li { margin-top: 6px; margin-bottom: 6px; }"
         )
-        path = asset_path("docs", "guide.md")
+        path = asset_path("docs", "guide_en.md" if current_ui_language() == "en" else "guide.md")
         document.setBaseUrl(QUrl.fromLocalFile(str(path)))
         try:
             self.browser.setMarkdown(path.read_text(encoding="utf-8"))

@@ -8,11 +8,13 @@ import re
 
 from PySide6.QtCore import QEvent, QPointF, QSize, QRect, QPersistentModelIndex, Signal, Qt
 from PySide6.QtGui import QCursor, QFont, QPainter, QPainterPath, QPen, QTextCharFormat, QTextLayout
-from PySide6.QtWidgets import QApplication, QAbstractItemView, QListWidget, QListWidgetItem, QMenu, QStyledItemDelegate, QStyle, QToolTip
+from PySide6.QtWidgets import QApplication, QAbstractItemView, QListWidget, QListWidgetItem, QMenu, QStyledItemDelegate, QStyle
+from .callout_tooltip import show_tooltip, show_item_tooltip
 
 from . import theme
-from .global_search import is_working_ru, match_spans
+from .global_search import is_working_ru, match_spans, matching_fields, source_text, target_text
 from .paths import english_to_russian_path
+from .languages import DEFAULT_TARGET_LANGUAGE, get_language_labels
 from .syntax_highlighting import syntax_ranges
 
 
@@ -109,7 +111,7 @@ def fitted_text(text, matches, metrics, width, *, with_offset=False):
     return (display, ranges, offset) if with_offset else (display, ranges)
 
 
-def tooltip(key, en, ru, path):
+def tooltip(key, en, ru, path, *, path_formatter=english_to_russian_path, language_labels=get_language_labels()):
     # Rich Qt tooltip supplies wrapping. Soft break opportunities also constrain
     # long unbroken keys/tokens without modifying any stored localization text.
     def escaped(value):
@@ -142,16 +144,16 @@ def tooltip(key, en, ru, path):
             parts.append(part)
         return "".join(parts)
 
-    logical_path = english_to_russian_path(path).as_posix() if path else "—"
+    logical_path = path_formatter(path).as_posix() if path else "—"
     primary = theme.css("text.primary")
     secondary = theme.css("text.secondary")
     label = theme.css("row.label")
     return ('<qt><table width="460" cellspacing="0" cellpadding="0"><tr><td>'
             f'<p style="margin:0; color:{primary};"><b>{escaped(key or "—")}</b></p>'
             f'<p style="margin-top:4px; margin-bottom:12px; color:{secondary};"><small>{escaped(logical_path)}</small></p>'
-            f'<p style="margin:0; color:{label};"><small>EN</small></p>'
+            f'<p style="margin:0; color:{label};"><small>{html.escape(language_labels[0])}</small></p>'
             f'<p style="margin-top:4px; margin-bottom:0; white-space:pre-wrap; color:{theme.css("row.source")};">{highlighted(en)}</p>'
-            f'<p style="margin-top:16px; margin-bottom:0; color:{label};"><small>RU</small></p>'
+            f'<p style="margin-top:16px; margin-bottom:0; color:{label};"><small>{html.escape(language_labels[1])}</small></p>'
             f'<p style="margin-top:4px; margin-bottom:0; white-space:pre-wrap; color:{primary};">{highlighted(ru)}</p>'
             '</td></tr></table></qt>')
 
@@ -241,7 +243,6 @@ class SearchResultDelegate(QStyledItemDelegate):
                         fmt.format.setBackground(theme.color('search.match.bg'))
                         fmt.format.setForeground(theme.color('search.match.fg'))
                     else:
-                        # Same diff colors as the existing detailed EN comparison.
                         fmt.format.setForeground(theme.color("search.replace.removed" if run_kind == "removed" else "search.replace.added"))
                         fmt.format.setFontStrikeOut(run_kind == "removed")
                     formats.append(fmt)
@@ -298,6 +299,7 @@ class SearchResults(QListWidget):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.update_scroll_step()
         self.setMouseTracking(True)
+        self.viewport().setProperty("_calloutTooltipManual", True)
         self.setItemDelegate(SearchResultDelegate(self))
 
     def clear(self):
@@ -366,8 +368,10 @@ class SearchResults(QListWidget):
             if index is not None:
                 title = {"ENTRY": QCoreApplication.translate("search_results", "Заменить в этой строке"), "FILE": QCoreApplication.translate("search_results", "Заменить в этом файле…"),
                          "ALL": QCoreApplication.translate("search_results", "Заменить всё в моде…")}[index.data(REPLACE_ROLE)["scope"]]
-                QToolTip.showText(event.globalPos(), title, self.viewport())
+                show_tooltip(self.viewport(), title, self.replace_action_rect(index, self.visualRect(index)))
                 return True
+            show_item_tooltip(self, self.indexAt(event.pos()))
+            return True
         return super().viewportEvent(event)
 
     def contextMenuEvent(self, event):
@@ -454,7 +458,7 @@ class SearchResults(QListWidget):
         self.addItem(item)
 
     def populate(self, matches, glossary_matches, query, mode, *, case_sensitive=False,
-                 mod_display_path=english_to_russian_path):
+                 mod_display_path=english_to_russian_path, target_language=DEFAULT_TARGET_LANGUAGE):
         self.clear()
         for source, title in (("mod", QCoreApplication.translate("search_results", "МОД")), ("stellaris", "VANILLA")):
             files = OrderedDict()
@@ -475,16 +479,23 @@ class SearchResults(QListWidget):
                                 count=len(rows))
                 for row_index, row in rows:
                     key = row.get("key") or ""
-                    en = row.get("new_text") if row.get("new_text") is not None else row.get("old_text") or ""
-                    ru = row.get("ru_text") or ""
-                    key_part = prepared_part(compact_text(key), query if mode == "key" else "", True,
+                    en, ru = source_text(row), target_text(row)
+                    fields = matching_fields(row, query, mode, case_sensitive=case_sensitive)
+                    key_match = "key" in fields
+                    key_part = prepared_part(compact_text(key), query if key_match else "", True,
                                              case_sensitive=case_sensitive)
                     data = {"kind": "result", "replaceable": source == "mod" and mode == "ru" and is_working_ru(row)}
-                    if mode == "key":
-                        parts = [key_part, prepared_part("· EN: " + (snippet(en) or "—")),
-                                 prepared_part("· RU: " + (snippet(ru) or "—"))]
+                    if key_match:
+                        # A key identifies one result. Its snippet is always the
+                        # target, including when the source also matched.
+                        preview, spans, _ = snippet_part(target_text(row), query if "target" in fields else "",
+                                                         case_sensitive=case_sensitive)
+                        parts = [key_part]
+                        if preview:
+                            parts.append(("· " + preview, [(a + 2, b + 2) for a, b in spans], False))
                     else:
-                        preview, spans, _ = snippet_part(ru if mode == "ru" else en, query, True,
+                        text = target_text(row) if "target" in fields else source_text(row)
+                        preview, spans, _ = snippet_part(text, query, True,
                                                          case_sensitive=case_sensitive)
                         parts = [(preview, spans, True)]
                         # The key separator is outside the RU text/match ranges.
@@ -502,9 +513,12 @@ class SearchResults(QListWidget):
                             target.update(occurrence=source_spans[0], ru_snapshot=ru,
                                           query=query, case_sensitive=case_sensitive)
                         item.setData(REPLACE_ROLE, target)
-                    item.setToolTip(tooltip(key, en, ru, display_path))
+                    item.setToolTip(tooltip(key, en, ru, path,
+                                           path_formatter=mod_display_path if source == "mod" else english_to_russian_path,
+                                           language_labels=get_language_labels(target_language if source == "mod" else DEFAULT_TARGET_LANGUAGE)))
                     self.addItem(item)
-        for scope, title in (("project", "Glossary · Project"), ("global", "Glossary · Global")):
+        for scope, title in (("project", QCoreApplication.translate("glossary_text", "Глоссарий проекта")),
+                             ("global", QCoreApplication.translate("glossary_text", "Общий глоссарий"))):
             selected = [match for match in glossary_matches if match["scope"] == scope]
             if not selected:
                 continue

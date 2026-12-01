@@ -10,7 +10,8 @@ from PySide6.QtWidgets import (
 
 from src import theme
 from src.compound_control import CompoundControl
-from src.mod_selector import HoverHelpLabel, ModTargetDialog, mod_name, russian_localisation
+from src.mod_selector import HoverHelpLabel, ModTargetDialog, mod_name, translation_localisation
+from src.languages import get_target_language
 from src.paths import mod_localisation
 
 
@@ -19,6 +20,7 @@ class ProjectSettingsDialog(QDialog):
         super().__init__(parent)
         self.settings = settings
         self.save_callback = save_callback
+        self.target_language = project.target_language
         self.source_root = project.resolve_path("source_mod_root")
         self.target_root = project.resolve_path("deploy_mod_root")
         self.setWindowTitle(QCoreApplication.translate("project_settings_dialog", "Настройки проекта"))
@@ -40,7 +42,7 @@ class ProjectSettingsDialog(QDialog):
         name.addWidget(self.name)
 
         source = group(QCoreApplication.translate("project_settings_dialog", "Исходный мод"),
-                       QCoreApplication.translate("project_settings_dialog", "Корневая папка оригинального мода, из которого берётся английская локализация.\nПосле смены пути используйте «Обновить источники», чтобы загрузить новую версию."))
+                       QCoreApplication.translate("project_settings_dialog", "Корневая папка исходного мода, из которого берётся английская локализация.\nПосле смены пути используйте «Обновить источники», чтобы загрузить новую версию."))
         self.source_path = QLineEdit()
         self.source_path.setReadOnly(True)
         self.source_path.setPlaceholderText(QCoreApplication.translate("project_settings_dialog", "Не выбран"))
@@ -52,7 +54,7 @@ class ProjectSettingsDialog(QDialog):
         source.addWidget(self.source_status)
 
         target = group(QCoreApplication.translate("project_settings_dialog", "Перевод"),
-                       QCoreApplication.translate("project_settings_dialog", "Папка мода, куда команда «Загрузить в папку mod» записывает готовый перевод.\nСмена папки не удаляет существующие файлы."))
+                       QCoreApplication.translate("project_settings_dialog", "Папка мода, куда команда «Загрузить в мод перевода» записывает готовый перевод.\nСмена папки не удаляет существующие файлы."))
         self.target_name = QLineEdit()
         self.target_name.setReadOnly(True)
         self.change_target = QPushButton(QCoreApplication.translate("project_settings_dialog", "Изменить"))
@@ -130,8 +132,10 @@ class ProjectSettingsDialog(QDialog):
                 if not root.is_dir():
                     message = QCoreApplication.translate("project_settings_dialog", "! Папка перевода не найдена")
                 else:
-                    message = (QCoreApplication.translate("project_settings_dialog", "✓ Русская локализация найдена") if russian_localisation(root)
-                               else QCoreApplication.translate("project_settings_dialog", "✓ Мод найден · русская локализация не найдена"))
+                    label = get_target_language(self.target_language).short_label
+                    message = (QCoreApplication.translate("project_settings_dialog", "✓ Локализация {0} найдена").format(label)
+                               if translation_localisation(root, self.target_language) else
+                               QCoreApplication.translate("project_settings_dialog", "✓ Мод найден · локализация {0} не найдена").format(label))
                     success = True
             except OSError:
                 message = QCoreApplication.translate("project_settings_dialog", "! Не удалось прочитать папку перевода")
@@ -146,7 +150,8 @@ class ProjectSettingsDialog(QDialog):
             self.refresh_source()
 
     def choose_target(self):
-        dialog = ModTargetDialog(self.settings.mods_directory, self, current=self.target_root, settings=self.settings)
+        dialog = ModTargetDialog(self.settings.mods_directory, self, current=self.target_root,
+                                 settings=self.settings, target_language=self.target_language)
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self.target_root = dialog.selector.path()
@@ -155,14 +160,8 @@ class ProjectSettingsDialog(QDialog):
             dialog.deleteLater()
 
     def detach_target(self):
-        answer = QMessageBox.question(
-            self, QCoreApplication.translate("project_settings_dialog", "Отвязать русский мод"), QCoreApplication.translate("project_settings_dialog", "Отвязать русский мод от проекта?\n\nФайлы мода не будут удалены. Путь можно выбрать снова позже."),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer == QMessageBox.StandardButton.Yes:
-            self.target_root = None
-            self.refresh_target()
+        self.target_root = None
+        self.refresh_target()
 
     def accept(self):
         name = self.name.text().strip()

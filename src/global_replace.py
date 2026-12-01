@@ -11,6 +11,7 @@ from PySide6.QtGui import QUndoCommand
 
 from .global_search import full_replacement_matches, is_working_ru
 from .translation_baseline import refresh_baseline
+from .languages import get_language_labels
 
 
 TRANSLATION_FIELDS = ("ru_text", "translation_status", "translation_state", "translation_origin",
@@ -59,10 +60,12 @@ class ReplacementPlan:
 
 
 class GlobalReplaceCommand(QUndoCommand):
-    def __init__(self, model, snapshots, scope):
-        super().__init__(QCoreApplication.translate("global_replace", "Замена RU · {0}").format(scope.value))
+    def __init__(self, model, snapshots, scope, *, origin=None, local_find_context=None):
+        super().__init__(QCoreApplication.translate("global_replace", "Замена {0} · {1}").format(getattr(model, "language_labels", get_language_labels())[1], scope.value))
         self.model = model
         self.snapshots = snapshots  # (row, entry_id, before, after), already validated.
+        self.origin = origin
+        self.local_find_context = local_find_context
 
     def redo(self):
         self.model.apply_translation_batch([(row, identity, after) for row, identity, before, after in self.snapshots])
@@ -95,11 +98,11 @@ class GlobalReplacementEngine(QObject):
         if not isinstance(replacement, str):
             raise TypeError(QCoreApplication.translate("global_replace", "Replacement должен быть строкой."))
         if scope in (ReplaceScope.OCCURRENCE, ReplaceScope.ENTRY) and not entry_id:
-            raise ValueError(QCoreApplication.translate("global_replace", "Для замены в записи требуется entry_id."))
+            raise ValueError(QCoreApplication.translate("global_replace", "Не удалось определить запись для замены. Повторите поиск."))
         if scope == ReplaceScope.OCCURRENCE and occurrence is None:
             raise ValueError(QCoreApplication.translate("global_replace", "Для одной замены требуется точный span совпадения."))
         if scope == ReplaceScope.FILE and not file:
-            raise ValueError(QCoreApplication.translate("global_replace", "Для замены файла требуется relative path."))
+            raise ValueError(QCoreApplication.translate("global_replace", "Не удалось определить файл для замены. Повторите поиск."))
         target_file = str(file).replace("\\", "/") if file is not None else None
         candidates = [row for row in self.model.rows
                       if (scope not in (ReplaceScope.OCCURRENCE, ReplaceScope.ENTRY) or row.get("entry_id") == entry_id)
@@ -113,7 +116,7 @@ class GlobalReplacementEngine(QObject):
             row = candidates[match.row]
             identity = row.get("entry_id")
             if not identity or identity in identities:
-                raise ValueError(QCoreApplication.translate("global_replace", "Запись не имеет уникального entry_id."))
+                raise ValueError(QCoreApplication.translate("global_replace", "Не удалось однозначно определить запись. Замена отменена."))
             identities.add(identity)
             spans = match.spans
             if scope == ReplaceScope.OCCURRENCE:
@@ -146,7 +149,7 @@ class GlobalReplacementEngine(QObject):
             if not identity:
                 continue
             if identity in numbers:
-                raise StaleReplacementError(QCoreApplication.translate("global_replace", "Повторяющийся entry_id. Замена отменена."))
+                raise StaleReplacementError(QCoreApplication.translate("global_replace", "Повторяется идентификатор записи. Замена отменена."))
             numbers[identity] = number
         snapshots = []
         for change in plan.changes:
@@ -163,8 +166,8 @@ class GlobalReplacementEngine(QObject):
             if "accepted_source_text" in row:
                 refresh_baseline(updated)
             if updated["ru_text"] != change.new_ru:
-                raise ValueError(QCoreApplication.translate("global_replace", "Замена отменена: {0} ({1}) хранит обязательное whitespace-значение EN. Изменения не применены.").format(change.key, change.file))
+                raise ValueError(QCoreApplication.translate("global_replace", "Замена отменена: перевод записи {0} ({1}) должен сохранять пустое или пробельное значение исходного текста. Изменения не применены.").format(change.key, change.file))
             after = {key: deepcopy(updated[key]) for key in TRANSLATION_FIELDS if key in updated}
             snapshots.append((number, change.entry_id, before, after))
-        self.model.undo_stack.push(GlobalReplaceCommand(self.model, snapshots, plan.scope))
+        self.model.undo_stack.push(GlobalReplaceCommand(self.model, snapshots, plan.scope, origin="global"))
         return True

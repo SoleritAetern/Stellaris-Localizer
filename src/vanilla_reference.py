@@ -14,7 +14,7 @@ from .parser import parse_localization_folder, build_key_index
 from .reference import build_reference_rows
 
 
-# Bump whenever the cache format OR parser/reference semantics change.
+# Cache version covers both storage format and parser/reference semantics.
 CACHE_VERSION = 2
 
 

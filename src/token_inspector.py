@@ -8,7 +8,8 @@ from weakref import ref
 
 from PySide6.QtCore import QAbstractProxyModel, QEvent, QModelIndex, QObject, QPersistentModelIndex, QPointF, QRect, QRectF, QSize, Qt, QTimer, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QCursor, QIcon, QKeySequence, QPainter, QPen, QPixmap, QTextCursor, QTextLine
-from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QTextBrowser, QToolButton, QToolTip, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QTextBrowser, QToolButton, QVBoxLayout, QWidget
+from .callout_tooltip import hide_tooltip
 from shiboken6 import isValid
 
 from . import theme
@@ -17,6 +18,7 @@ from .compact_lookup import LookupIndicator, source_label
 from .text_selection import localization_tokens
 from .icons import paint_check
 from .local_find import LocalFind
+from .languages import get_language_labels
 
 
 def python_position(text, position):
@@ -139,8 +141,8 @@ class TokenInspector(QFrame):
         compact_layout.addWidget(self.compact_footer)
         self.copy_ru_button = QToolButton()
         self.copy_ru_button.setIcon(self.small_icon("copy"))
-        self.copy_ru_button.setToolTip(QCoreApplication.translate("token_inspector", "Копировать RU"))
-        self.copy_ru_button.setAccessibleName(QCoreApplication.translate("token_inspector", "Копировать RU"))
+        self.copy_ru_button.setToolTip(QCoreApplication.translate("token_inspector", "Копировать {0}").format(window.model.language_labels[1]))
+        self.copy_ru_button.setAccessibleName(self.copy_ru_button.toolTip())
         self._connect(self.copy_ru_button, self.copy_ru_button.clicked, self.copy_compact_ru)
         self.expand_button = QToolButton()
         self.expand_button.setIcon(self.small_icon("expand"))
@@ -181,7 +183,9 @@ class TokenInspector(QFrame):
         self.detail_note.setStyleSheet(f"color: {theme.css('text.secondary')};")
         details_layout.addWidget(self.detail_note)
         self.text_blocks = {}
-        for name, title in (("en", "EN"), ("ru", "RU"), ("display", QCoreApplication.translate("token_inspector", "Дополнительный текст"))):
+        self.text_block_labels = {}
+        labels = window.model.language_labels
+        for name, title in (("en", labels[0]), ("ru", labels[1]), ("display", QCoreApplication.translate("token_inspector", "Дополнительный текст"))):
             frame = QFrame()
             frame.setObjectName("inspectorBlock")
             block_layout = QVBoxLayout(frame)
@@ -189,6 +193,7 @@ class TokenInspector(QFrame):
             block_layout.setSpacing(2)
             block_header = QHBoxLayout()
             label = QLabel(title)
+            self.text_block_labels[name] = label
             label.setStyleSheet(f"color: {theme.css('text.secondary')}; border: none;")
             block_header.addWidget(label)
             block_header.addStretch(1)
@@ -511,7 +516,7 @@ class TokenInspector(QFrame):
             popup.copy_button.setIconSize(QSize(16, 16))
             popup.copy_button.setFixedSize(24, 24)
             popup.copy_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            popup.copy_button.setToolTip(QCoreApplication.translate("token_inspector", "Копировать RU"))
+            popup.copy_button.setToolTip(QCoreApplication.translate("token_inspector", "Копировать {0}").format(self.window.model.language_labels[1]))
             popup.copy_button.setAccessibleName(popup.copy_button.toolTip())
             self._connect(popup.copy_button, popup.copy_button.clicked, lambda: self.copy_nested(depth))
             footer.addWidget(popup.copy_button)
@@ -541,8 +546,10 @@ class TokenInspector(QFrame):
         text = (value if value is not None else QCoreApplication.translate("token_inspector", "Перевод отсутствует")) if len(definitions) == 1 else (
             QCoreApplication.translate("token_inspector", "Несколько определений") if definitions else QCoreApplication.translate("token_inspector", "Ключ не найден"))
         popup.value = value
+        popup.copy_button.setToolTip(QCoreApplication.translate("token_inspector", "Копировать {0}").format(self.labels_for_scope(scope)[1]))
+        popup.copy_button.setAccessibleName(popup.copy_button.toolTip())
         popup.body.setText(text[:1000])
-        popup.source_label.setText((QCoreApplication.translate("token_inspector", "Мод") if scope == "Project" else "Vanilla") if definitions else "")
+        popup.source_label.setText((QCoreApplication.translate("token_inspector", "Мод") if scope == "Project" else QCoreApplication.translate("sidebar", "Базовая игра")) if definitions else "")
         popup.copy_button.setVisible(value is not None)
         self.position_nested()
 
@@ -823,7 +830,7 @@ class TokenInspector(QFrame):
     def eventFilter(self, watched, event):
         if not self._alive():
             return False
-        window = self.window  # _alive checked both Python reference and C++ owner.
+        window = self.window
         if not window.isVisible() or watched is None or not isValid(watched):
             return False
         if (self.expanded and event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
@@ -838,7 +845,7 @@ class TokenInspector(QFrame):
                     return True
         if event.type() == QEvent.Type.ToolTip and self.isVisible() and isinstance(watched, QWidget):
             if any(isValid(view) and (watched is view or view.isAncestorOf(watched)) for view in self.views):
-                QToolTip.hideText()
+                hide_tooltip()
                 event.accept()
                 return True
         if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape and self.isVisible():
@@ -927,7 +934,7 @@ class TokenInspector(QFrame):
         self.compact.show()
         self.loading = key is not None
         self.position_panel()
-        QToolTip.hideText()
+        hide_tooltip()
         self.show()
         self.raise_()
         self.pointer.start()
@@ -947,12 +954,13 @@ class TokenInspector(QFrame):
         self.expand_button.setEnabled(True)
         token, key = hit.token, hit.token.key
         self.header_key = key if key is not None else token.raw
-        # Preserve the previous expression-copy payload (without brackets).
+        # Expression-copy payload excludes brackets.
         self.copies["key"] = key if key is not None else token.expression
         self.key_copy.setToolTip(QCoreApplication.translate("token_inspector", "Скопировать ключ") if key is not None else QCoreApplication.translate("token_inspector", "Скопировать выражение"))
         self.key_copy.setAccessibleName(self.key_copy.toolTip())
         self.definitions = definitions
         self.definition_scope = scope
+        self.update_language_labels(scope)
         self.definition_choice.blockSignals(True)
         self.definition_choice.clear()
         for en, file, line, row in definitions:
@@ -984,7 +992,7 @@ class TokenInspector(QFrame):
         self.details.hide()
         # Display is bounded, clipboard retains the complete exact RU value.
         self.compact_text.setText(compact_text[:1000])
-        self.compact_source.setText((QCoreApplication.translate("token_inspector", "Мод") if scope == "Project" else "Vanilla") if definitions else "")
+        self.compact_source.setText((QCoreApplication.translate("token_inspector", "Мод") if scope == "Project" else QCoreApplication.translate("sidebar", "Базовая игра")) if definitions else "")
         self.copy_ru_button.setVisible(self.compact_ru is not None)
         self.go_button.setEnabled(self.target is not None and scope == "Project" and bool(self.target[1].get("entry_id")))
         self.panel_button.setEnabled(self.target is not None)
@@ -994,7 +1002,7 @@ class TokenInspector(QFrame):
                                  and source.isValid() and source.model() is self.window.model)
         self.edit_button.hide()
         self.position_panel()
-        QToolTip.hideText()
+        hide_tooltip()
         self.show()
         self.raise_()
         self.pointer.start()
@@ -1004,6 +1012,19 @@ class TokenInspector(QFrame):
         if row is None or row.get("translation_origin") == "en_fallback" or row.get("translation_state") == "untranslated":
             return None
         return row.get("ru_text")
+
+    def labels_for_scope(self, scope):
+        return self.window.model.language_labels if scope == "Project" else get_language_labels()
+
+    def update_language_labels(self, scope):
+        labels = self.labels_for_scope(scope)
+        self.copy_ru_button.setToolTip(QCoreApplication.translate("token_inspector", "Копировать {0}").format(labels[1]))
+        self.copy_ru_button.setAccessibleName(self.copy_ru_button.toolTip())
+        for name, label in zip(("en", "ru"), labels):
+            self.text_block_labels[name].setText(label)
+            button = self.text_blocks[name][2]
+            button.setToolTip(QCoreApplication.translate("token_inspector", "Скопировать {0}").format(label))
+            button.setAccessibleName(button.toolTip())
 
     def display_file(self, scope, file):
         if file is None:
@@ -1089,10 +1110,8 @@ class TokenInspector(QFrame):
                 text_height = metrics.boundingRect(QRect(0, 0, text_width, 10000),
                                                    Qt.TextFlag.TextWordWrap, text[:1000]).height()
                 browser.setFixedHeight(min(text_limit, max(metrics.lineSpacing() + 4, text_height + 5)))
-            # Child height changes post LayoutRequest events. Before measuring
-            # an animation target, invalidate every enclosing layout explicitly:
-            # otherwise details still reports QTextBrowser's initial 192px hint
-            # (or the previous text's height), stretching/clipping the blocks.
+            # Invalidate enclosing layouts before measuring; QTextBrowser's height hint may still be
+            # stale.
             for name, browser in visible_blocks:
                 block = self.text_blocks[name][0]
                 block.ensurePolished()
@@ -1200,7 +1219,7 @@ class TokenInspector(QFrame):
             return
         text = self.window.model.rows[source.row()].get("ru_text") or ""
         if text != hit.text:
-            self.message.setText(QCoreApplication.translate("token_inspector", "RU изменился. Закройте панель и откройте токен заново."))
+            self.message.setText(QCoreApplication.translate("token_inspector", "{0} изменился. Закройте панель и откройте токен заново.").format(self.window.model.language_labels[1]))
             return
         replacement = hit.token.with_display(self.display_input.text())
         tokens = localization_tokens(replacement)

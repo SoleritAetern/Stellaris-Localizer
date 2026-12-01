@@ -1,10 +1,14 @@
 from collections import defaultdict
+from pathlib import Path
+import re
 
 from src.parser import parse_localization_folder
-from src.paths import english_to_russian_path
+from src.paths import english_to_target_path
+from src.languages import DEFAULT_TARGET_LANGUAGE, get_target_language
 
 
-def validate_build(new_en_path, output_ru_path):
+def validate_build(new_en_path, output_ru_path, *, target_language=DEFAULT_TARGET_LANGUAGE, source_prefix=""):
+    language = get_target_language(target_language)
     issues = []
 
     new_files, new_entries = parse_localization_folder(
@@ -13,22 +17,29 @@ def validate_build(new_en_path, output_ru_path):
         )
     ru_files, ru_entries = parse_localization_folder(
         output_ru_path,
-        language="russian",
+        language=language.id,
         )
 
-    # Каких русских файлов мы ожидаем от структуры NEW EN
+    # Expected target files retain the EN template's relative structure.
     expected_files = {
-        english_to_russian_path(
-            file_path.relative_to(new_en_path)
+        english_to_target_path(
+            Path(source_prefix) / file_path.relative_to(new_en_path), language.id
         )
         for file_path in new_files
     }
 
-    # Какие файлы реально были созданы
     actual_files = {
         file_path.relative_to(output_ru_path)
         for file_path in ru_files
     }
+
+    header_pattern = re.compile(re.escape(language.header) + r"\s*(?:#.*)?")
+    for file_path in ru_files:
+        with file_path.open("r", encoding="utf-8-sig") as stream:
+            header = next((line.strip() for line in stream
+                           if line.strip() and not line.lstrip().startswith("#")), "")
+        if not header_pattern.fullmatch(header):
+            issues.append(f"WRONG HEADER | {file_path.relative_to(output_ru_path)} | expected {language.header}")
 
     missing_files = expected_files - actual_files
     extra_files = actual_files - expected_files
@@ -43,19 +54,17 @@ def validate_build(new_en_path, output_ru_path):
             f"EXTRA FILE | {file_path}"
         )
 
-    # Собираем ключи NEW EN по будущим русским файлам
     expected_keys = defaultdict(list)
 
     for entry in new_entries:
-        russian_path = english_to_russian_path(
-            entry["relative_path"]
+        russian_path = english_to_target_path(
+            Path(source_prefix) / entry["relative_path"], language.id
         )
 
         expected_keys[russian_path].append(
             entry["key"]
         )
 
-    # Собираем реально созданные русские ключи
     actual_keys = defaultdict(list)
 
     for entry in ru_entries:
@@ -63,7 +72,6 @@ def validate_build(new_en_path, output_ru_path):
             entry["key"]
         )
 
-    # Проверяем каждый файл
     for file_path in sorted(expected_files):
         expected = expected_keys[file_path]
         actual = actual_keys[file_path]
@@ -87,7 +95,6 @@ def validate_build(new_en_path, output_ru_path):
                 f"EXTRA KEY | {file_path} | {key}"
             )
 
-        # Если набор ключей одинаковый, но порядок другой
         if (
             not missing_keys
             and not extra_keys

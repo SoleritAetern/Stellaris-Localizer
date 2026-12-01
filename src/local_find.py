@@ -4,12 +4,13 @@ from PySide6.QtCore import QCoreApplication
 
 from collections import defaultdict
 from copy import deepcopy
+from dataclasses import dataclass
 
 from shiboken6 import isValid
 
-from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, QPropertyAnimation, QEasingCurve, QItemSelectionModel, QPersistentModelIndex, QSignalBlocker
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, QPropertyAnimation, QEasingCurve, QItemSelectionModel, QPersistentModelIndex, QSignalBlocker
 from PySide6.QtGui import QAction, QKeySequence, QTextCharFormat, QTextLayout, QTextCursor, QTextFormat
-from PySide6.QtWidgets import QAbstractItemView, QFrame, QHBoxLayout, QVBoxLayout, QLabel, QLineEdit, QToolButton, QMessageBox, QWidget, QSizePolicy, QTextEdit
+from PySide6.QtWidgets import QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QVBoxLayout, QLabel, QLineEdit, QToolButton, QMessageBox, QWidget, QSizePolicy, QTextEdit
 
 from . import theme
 from .shortcuts import SHORTCUTS
@@ -17,10 +18,17 @@ from .global_search import match_spans
 from .global_replace import GlobalReplaceCommand, ReplaceScope, TRANSLATION_FIELDS
 from .translation_baseline import refresh_baseline
 from .find_current import FindAutoReveal, FindQueryEdit, FindCursorTracker, find_button_cursors, nearest_span, local_find_state
-from .local_replace_dialog import confirm_replace_all
+from .resources import themed_svg_icon
 
 
 _FIND_MARKER = int(QTextFormat.Property.UserProperty) + 183
+
+
+@dataclass(frozen=True)
+class LocalReplaceContext:
+    hit: tuple  # entry_id, field, Python start/end offsets in the original RU.
+    original_text: str
+    settings: tuple
 
 
 class LocalFind(QFrame):
@@ -36,6 +44,7 @@ class LocalFind(QFrame):
         self.replacement = QLineEdit()
         self.view.local_find = self
         self.setObjectName("localFind")
+        self.setProperty("tooltipPlacement", "bottom")
         self.replace_mode = False
         self._replacement_undo_active = False
         self.selection_scope = None
@@ -52,15 +61,17 @@ class LocalFind(QFrame):
         body.setSpacing(3)
         outer.addLayout(body, 1)
         self.find_row = QWidget()
-        layout = QHBoxLayout(self.find_row)
+        self.find_row.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        layout = QGridLayout(self.find_row)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setColumnStretch(0, 1)
         body.addWidget(self.find_row)
         layout.setSpacing(4)
-        self.input.setPlaceholderText(QCoreApplication.translate("local_find", "Найти в RU"))
+        self.input.setPlaceholderText(QCoreApplication.translate("local_find", "Найти в {0}").format(window.model.language_labels[1]))
         self.input.setClearButtonEnabled(True)
         self.input.setMinimumWidth(60)
         self.counter = QLabel("0 / 0")
-        layout.addWidget(self.input, 1)
+        layout.addWidget(self.input, 0, 0)
         controls = QWidget()
         buttons = QHBoxLayout(controls)
         buttons.setContentsMargins(0, 0, 0, 0)
@@ -77,7 +88,7 @@ class LocalFind(QFrame):
         self.in_selection.setToolTip(QCoreApplication.translate("local_find", "Искать только в выделении"))
         self.in_selection.setAccessibleName(QCoreApplication.translate("local_find", "Искать только в выделении"))
         buttons.addWidget(self.in_selection)
-        layout.addWidget(controls)
+        layout.addWidget(controls, 0, 1)
         for label, tip, callback in (("↑", QCoreApplication.translate("local_find", "Предыдущее · Shift+F3"), lambda: self.step(-1)),
                                      ("↓", QCoreApplication.translate("local_find", "Следующее · F3"), lambda: self.step(1)),
                                      ("×", QCoreApplication.translate("local_find", "Закрыть · Esc"), self.close_find)):
@@ -88,27 +99,37 @@ class LocalFind(QFrame):
             button.clicked.connect(callback)
             buttons.addWidget(button)
         self.replace_row = QWidget()
-        replacement_layout = QHBoxLayout(self.replace_row)
+        replacement_layout = QGridLayout(self.replace_row)
         replacement_layout.setContentsMargins(0, 0, 0, 0)
         replacement_layout.setSpacing(4)
+        replacement_layout.setColumnStretch(0, 1)
         self.replacement.setPlaceholderText(QCoreApplication.translate("local_find", "Заменить на"))
         self.replacement.setMinimumWidth(60)
-        replacement_layout.addWidget(self.replacement, 1)
+        replacement_layout.addWidget(self.replacement, 0, 0)
         replace_controls = QWidget()
         replace_buttons = QHBoxLayout(replace_controls)
         replace_buttons.setContentsMargins(0, 0, 0, 0)
         replace_buttons.setSpacing(3)
         replace_buttons.addStretch()
-        for label, tip, callback in ((QCoreApplication.translate("local_find", "Заменить"), QCoreApplication.translate("local_find", "Заменить текущее и перейти к следующему"), self.replace_current),
-                                     (QCoreApplication.translate("local_find", "Заменить всё"), QCoreApplication.translate("local_find", "Заменить всё в текущем наборе…"), self.replace_all)):
+        self.replace_buttons = []
+        for icon, tip, callback in (("replace.svg", QCoreApplication.translate("local_find", "Заменить (Enter)"), self.replace_current),
+                                    ("replace-all.svg", QCoreApplication.translate("local_find", "Заменить всё (Ctrl+Alt+Enter)"), self.replace_all)):
             button = QToolButton()
-            button.setText(label)
+            button.setObjectName("localReplaceAction")
+            button.setFixedSize(26, 26)
+            button.setIconSize(QSize(18, 18))
+            button.setIcon(themed_svg_icon(icon))
+            button.setAutoRaise(True)
             button.setToolTip(tip)
+            button.setAccessibleName(tip)
             button.clicked.connect(callback)
             replace_buttons.addWidget(button)
+            self.replace_buttons.append(button)
+        # Both grids share one fixed control-column width; only the fields
+        # stretch. Showing the animated row cannot change either field edge.
         controls.setFixedWidth(max(controls.sizeHint().width(), replace_controls.sizeHint().width()) + 24)
         replace_controls.setFixedWidth(controls.width())
-        replacement_layout.addWidget(replace_controls)
+        replacement_layout.addWidget(replace_controls, 0, 1)
         body.addWidget(self.replace_row)
         self.replace_row.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.replace_row.setMaximumHeight(0)
@@ -118,6 +139,11 @@ class LocalFind(QFrame):
         self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.animation.valueChanged.connect(lambda value: self.reposition())
         self.animation.finished.connect(self.finish_animation)
+        for button in self.findChildren(QToolButton):
+            if not self.input.isAncestorOf(button) and not self.replacement.isAncestorOf(button):
+                # Keep native button metrics when applying the shared flat skin.
+                button.setFixedSize(button.sizeHint().expandedTo(button.minimumSize()).boundedTo(button.maximumSize()))
+                button.setProperty("localFindControl", True)
         self.setStyleSheet(f"""
             QFrame#localFind QLineEdit {{
                 background: {theme.css('surface.window')};
@@ -126,7 +152,18 @@ class LocalFind(QFrame):
             }}
             QFrame#localFind QLineEdit:hover {{ border-color: {theme.css('border.hover')}; }}
             QFrame#localFind QLineEdit:focus {{ border-color: {theme.css('border.find_focus')}; }}
-            QFrame#localFind QToolButton:checked {{ background: {theme.css('surface.selected')}; border-radius: 3px; }}
+            QToolButton[localFindControl="true"] {{ border: none; border-radius: 4px; padding: 0;
+                background: transparent; color: {theme.css('icon.default')}; }}
+            QToolButton[localFindControl="true"]:checked {{ background: {theme.css('surface.selected')};
+                color: {theme.css('icon.hover')}; }}
+            QToolButton[localFindControl="true"]:enabled:hover {{ background: {theme.css('surface.selected')};
+                color: {theme.css('icon.hover')}; }}
+            QToolButton[localFindControl="true"]:checked:enabled:hover {{ background: {theme.css('border.find')}; }}
+            QToolButton[localFindControl="true"]:enabled:pressed,
+            QToolButton[localFindControl="true"]:checked:enabled:pressed {{ background: {theme.css('border.hover')};
+                color: {theme.css('icon.hover')}; }}
+            QToolButton[localFindControl="true"]:disabled {{ background: transparent; color: {theme.css('icon.disabled')}; }}
+            QToolButton[localFindControl="true"]:checked:disabled {{ background: {theme.css('surface.selected')}; }}
         """)
         self.matches, self.by_entry, self.sources = [], {}, {}
         self.current = -1
@@ -210,7 +247,7 @@ class LocalFind(QFrame):
         self._escape_host = host
         self.in_selection.setVisible(target is None)
         self.input.setPlaceholderText(QCoreApplication.translate("local_find", "Найти в глоссарии") if target is not None
-                                      else QCoreApplication.translate("local_find", "Найти в RU"))
+                                      else QCoreApplication.translate("local_find", "Найти в {0}").format(self.window.model.language_labels[1]))
         self.matches, self.by_entry, self.sources, self.match_rows = [], {}, {}, {}
         self.current = -1
         self.dirty = self.query_changed = True
@@ -328,7 +365,9 @@ class LocalFind(QFrame):
         available = max(1, self.viewport.width() - 16)
         self.setFixedWidth(min(600, available))
         extra = 0 if self.replace_row.isHidden() else min(self.replace_row.maximumHeight(), self.replace_row.sizeHint().height()) + 3
-        self.setFixedHeight(self.find_row.sizeHint().height() + extra + 10)
+        margins, frame = self.layout().contentsMargins(), self.contentsMargins()
+        self.setFixedHeight(self.find_row.sizeHint().height() + extra + margins.top() + margins.bottom()
+                            + frame.top() + frame.bottom())
         self.move(max(0, self.viewport.width() - self.width() - 8), 8)
         self.raise_()
 
@@ -338,6 +377,7 @@ class LocalFind(QFrame):
         if enabled == self.replace_mode:
             return
         self.replace_mode = enabled
+        self.update_replace_controls()
         self.disclosure.setArrowType(Qt.ArrowType.DownArrow if enabled else Qt.ArrowType.RightArrow)
         self.animation.stop()
         if self.isHidden():
@@ -425,6 +465,9 @@ class LocalFind(QFrame):
             return False
         if watched is viewport and event.type() == QEvent.Type.Resize:
             self.reposition()
+        if (event.type() == QEvent.Type.ReadOnlyChange and self.text_target is not None
+                and watched is self.text_target.editor):
+            self.update_replace_controls()
         if (not self.isHidden() and event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
                 and event.key() == Qt.Key.Key_Escape):
             # Panel buttons also need to claim Esc before enclosing workspace
@@ -433,14 +476,28 @@ class LocalFind(QFrame):
                 self.close_find()
             event.accept()
             return True
+        panel_control = (watched is input_widget or watched is replacement_widget
+                         or isinstance(watched, QToolButton) and self.isAncestorOf(watched))
+        if (panel_control and not self.isHidden() and self.replace_mode
+                and event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
+                                        | Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.MetaModifier)
+                == (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            if event.type() == QEvent.Type.KeyPress:
+                self.replace_all()
+            event.accept()
+            return True
         if watched is input_widget or watched is replacement_widget:
             if self._replacement_undo_active and event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
                 undo = event.matches(QKeySequence.StandardKey.Undo)
                 redo = event.matches(QKeySequence.StandardKey.Redo)
                 if undo or redo:
                     if event.type() == QEvent.Type.KeyPress:
-                        stack = self.text_target.editor if self.text_target is not None else self.window.model.undo_stack
-                        (stack.undo if undo else stack.redo)()
+                        if self.text_target is not None:
+                            (self.text_target.editor.undo if undo else self.text_target.editor.redo)()
+                        else:
+                            self.window.project_history_action(redo=redo)
                     event.accept()
                     return True
             keys = (Qt.Key.Key_Return, Qt.Key.Key_Enter)
@@ -571,7 +628,7 @@ class LocalFind(QFrame):
                 return rect.y() + (first.y() + last.y() + last.height()) / 2
         return rect.center().y()
 
-    def rebuild(self, *, navigate_query=True):
+    def rebuild(self, *, navigate_query=True, history_hit=None):
         self.timer.stop()
         if self.isHidden():
             return
@@ -610,15 +667,99 @@ class LocalFind(QFrame):
                     hit = (identity, "ru_text", start, end)
                     self.by_entry[identity].append((len(self.matches), hit))
                     self.matches.append(hit)
-        self.current = (self.nearest_match(anchor or self.capture_anchor())
-                        if anchor is not None or query_changed or draft_index is not None or previous not in self.matches
-                        else self.matches.index(previous))
+        if history_hit is not None:
+            # History must never substitute a nearby match for the saved one.
+            self.current = self.matches.index(history_hit) if history_hit in self.matches else -1
+        else:
+            self.current = (self.nearest_match(anchor or self.capture_anchor())
+                            if anchor is not None or query_changed or draft_index is not None or previous not in self.matches
+                            else self.matches.index(previous))
         self.update_counter()
         self.view.viewport().update()
         self.highlight_editor()
 
     def replacement_text(self):
         return self.state.replacement
+
+    def history_settings(self):
+        files = self.proxy.selected_files
+        return (self.input.text(), self.case_sensitive.isChecked(), self.selection_scope,
+                self.proxy.mode, None if files is None else frozenset(files), self.proxy.search_text)
+
+    def replacement_history_context(self):
+        if self.text_target is not None or not 0 <= self.current < len(self.matches):
+            return None
+        hit = self.matches[self.current]
+        number = self.sources.get(hit[0])
+        if number is None:
+            return None
+        return LocalReplaceContext(hit, self.window.model.rows[number]["ru_text"] or "", self.history_settings())
+
+    def restore_replacement_history(self, context, *, redo):
+        self.auto_reveal.cancel()
+        previous = self.matches[self.current] if 0 <= self.current < len(self.matches) else ()
+        number = self.window.entry_rows.get(context.hit[0])
+        restore = (not redo and not self.isHidden() and self.text_target is None
+                   and self.history_settings() == context.settings and number is not None
+                   and self.window.model.rows[number].get("entry_id") == context.hit[0]
+                   and (self.window.model.rows[number].get("ru_text") or "") == context.original_text)
+        with self.cursor_tracker.navigation():
+            # Reserve the ordinary file/filter navigation, but let the exact
+            # match decide scrolling when it can be restored (including tall cards).
+            positioned = not restore
+            self.window.open_workspace_entry(context.hit[0], from_history=True, position=positioned)
+            if self.text_target is not None or self.isHidden():
+                if not positioned:
+                    self.window.open_workspace_entry(context.hit[0], from_history=True)
+                return
+            same_settings = self.history_settings() == context.settings
+            restore = restore and same_settings
+            hit = previous if redo or not same_settings else ()
+            self.rebuild(history_hit=context.hit if restore else hit)
+            if restore and self.current >= 0:
+                self._reveal_history_current()
+            elif not positioned:
+                self.window.open_workspace_entry(context.hit[0], from_history=True)
+            self.window.save_current_tab_state()
+
+    def _reveal_history_current(self):
+        identity, field, start, end = self.matches[self.current]
+        number = self.sources[identity]
+        index = self.proxy.mapFromSource(self.window.model.index(number, 0))
+        if not index.isValid():
+            return
+        self._text_anchor = (QPersistentModelIndex(index), field, (start, end))
+        activating = self.view._activating_pointer_editor
+        self.view._activating_pointer_editor = True
+        try:
+            self.view.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.NoUpdate)
+        finally:
+            self.view._activating_pointer_editor = activating
+        text = self.window.model.rows[number]["ru_text"] or ""
+        left = len(text[:start].encode("utf-16-le")) // 2
+        right = len(text[:end].encode("utf-16-le")) // 2 - 1
+        page = max(1, self.view.viewport().height() - self.view._bottom_content_inset)
+        for attempt in range(3):
+            option = self.view._option(index)
+            layout = self.view.itemDelegate().row_layout(option, index)
+            first = layout.russian_layout.lineForTextPosition(left)
+            last = layout.russian_layout.lineForTextPosition(right)
+            if not first.isValid() or not last.isValid():
+                self.view.reveal_card(index)
+                break
+            top = option.rect.y() + layout.russian.y() + first.y()
+            bottom = option.rect.y() + layout.russian.y() + last.y() + last.height()
+            if top >= 0 and bottom <= page:
+                break
+            if attempt == 0:
+                self.view.reveal_card(index)
+                continue
+            margin = min(24, max(0, (page - (bottom - top)) / 2))
+            delta = top - margin if top < 0 or bottom - top > page else bottom - page + margin
+            bar = self.view.verticalScrollBar()
+            bar.setValue(bar.value() + round(delta))
+            self.view._ensure_window()
+        self.view.viewport().update()
 
     def apply_changes(self, changes, *, batch):
         """Use the existing snapshot command, with the local scope already resolved."""
@@ -637,12 +778,13 @@ class LocalFind(QFrame):
             if "accepted_source_text" in row:
                 refresh_baseline(updated)
             if updated["ru_text"] != value:
-                raise ValueError(QCoreApplication.translate("local_find", "Запись {0} должна сохранять whitespace-значение EN. Замена отменена.").format(row.get('key', identity)))
+                raise ValueError(QCoreApplication.translate("local_find", "Перевод записи {0} должен сохранять пустое или пробельное значение исходного текста. Замена отменена.").format(row.get('key', identity)))
             after = {key: deepcopy(updated[key]) for key in TRANSLATION_FIELDS if key in updated}
             snapshots.append((number, identity, before, after))
         if snapshots:
-            command = GlobalReplaceCommand(model, snapshots, ReplaceScope.ALL if batch else ReplaceScope.OCCURRENCE)
-            command.setText(QCoreApplication.translate("local_find", "Заменить всё в локальном RU") if batch else QCoreApplication.translate("local_find", "Заменить совпадение RU"))
+            command = GlobalReplaceCommand(model, snapshots, ReplaceScope.ALL if batch else ReplaceScope.OCCURRENCE,
+                                           origin="local_find", local_find_context=self.replacement_history_context())
+            command.setText((QCoreApplication.translate("local_find", "Заменить все совпадения ({0})") if batch else QCoreApplication.translate("local_find", "Заменить совпадение ({0})")).format(self.window.model.language_labels[1]))
             model.undo_stack.push(command)
             self._replacement_undo_active = True
 
@@ -719,8 +861,6 @@ class LocalFind(QFrame):
         if not changes:
             return
         settings = (query, replacement, self.case_sensitive.isChecked(), self.selection_scope)
-        if not confirm_replace_all(self, len(self.matches)):
-            return
         if self.text_target is not None or self.dirty or settings != (self.input.text(), self.replacement_text(), self.case_sensitive.isChecked(), self.selection_scope):
             self.rebuild(navigate_query=False)
             return
@@ -739,8 +879,6 @@ class LocalFind(QFrame):
         revision = editor.document().revision()
         settings = (self.state.query, self.state.replacement, self.state.case_sensitive)
         spans = tuple(self.matches)
-        if not confirm_replace_all(self, len(spans)):
-            return
         if (self.text_target is not target or target.editor is not editor
                 or editor.document().revision() != revision
                 or settings != (self.state.query, self.state.replacement, self.state.case_sensitive)):
@@ -751,6 +889,13 @@ class LocalFind(QFrame):
 
     def update_counter(self):
         self.counter.setText(f"{self.current + 1} / {len(self.matches)}")
+        self.update_replace_controls()
+
+    def update_replace_controls(self):
+        available = (self.replace_mode and bool(self.matches)
+                     and (self.text_target is None or not self.text_target.editor.isReadOnly()))
+        for button in self.replace_buttons:
+            button.setEnabled(available)
 
     def step(self, direction):
         self.auto_reveal.cancel()

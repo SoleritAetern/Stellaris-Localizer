@@ -3,14 +3,14 @@ from PySide6.QtCore import QCoreApplication
 import re
 import shutil
 import os
-import tempfile
-import sys
 import time
 from pathlib import Path
 
 from src.localization_document import read_documents
 from src.localization_syntax import parse_entry_line, disabled_entry_parts, is_whitespace_text, escape_localization_text
-from src.paths import english_to_russian_path
+from src.paths import english_to_target_path
+from src.languages import DEFAULT_TARGET_LANGUAGE, get_target_language
+from src.export_cleanup import ExportStaging
 
 
 def _replace_export_path(source, destination):
@@ -28,74 +28,83 @@ def _replace_export_path(source, destination):
 def _publication_error(output_path, error, *, recovery=None):
     if getattr(error, "winerror", None) in (5, 32, 33):
         message = (
-            QCoreApplication.translate("exporter", "Не удалось заменить output_ru. Папка или один из файлов используется другой программой. Закройте Проводник/редактор, использующий эту папку, и повторите экспорт.")
+            QCoreApplication.translate("exporter", "Не удалось заменить файлы экспорта. Папка или один из файлов используется другой программой. Закройте использующую их программу и повторите экспорт.")
         )
         if error.winerror == 5:
             message += QCoreApplication.translate("exporter", "\nWindows также может возвращать этот отказ при недостаточных правах доступа к папке.")
     else:
-        message = QCoreApplication.translate("exporter", "Не удалось заменить output_ru. Новый результат не опубликован.")
+        message = QCoreApplication.translate("exporter", "Не удалось заменить файлы экспорта. Новые файлы не сохранены.")
     message += (QCoreApplication.translate("exporter", "\n\nПредыдущий результат сохранён: {0}").format(recovery) if recovery is not None
                 else QCoreApplication.translate("exporter", "\n\nПредыдущий результат не изменён."))
     message += QCoreApplication.translate("exporter", "\nПапка: {0}\nДетали: {1}").format(output_path, error)
     return OSError(message)
 
 
-def build_russian_localization(new_en_path, ru_index, output_path, *, documents=None, rows=(), source_prefix=""):
+def build_russian_localization(new_en_path, ru_index, output_path, *, documents=None, rows=(), source_prefix="",
+                               target_language=DEFAULT_TARGET_LANGUAGE, cleanup_warning=None):
     """Build completely before replacing OUTPUT; retain the previous result on failure."""
+    target_language = get_target_language(target_language).id
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=".sl-export-", dir=output_path.parent)).resolve()
+    maintenance = ExportStaging(output_path.parent, cleanup_warning)
+    temporary = maintenance.path
     backup, staged = temporary / "previous", temporary / "result"
     preserve_backup = False
     try:
         result = _build_russian_localization(Path(new_en_path), ru_index, staged, documents=documents, rows=rows,
-                                             source_prefix=source_prefix)
-        if output_path.exists():
-            try:
-                _replace_export_path(output_path, backup)
-            except OSError as error:
-                raise _publication_error(output_path, error) from error
+                                             source_prefix=source_prefix, target_language=target_language)
+        publication_attempted = False
         try:
+            # Keep backups until publication or rollback has fully completed,
+            # including interruptions immediately after a successful rename.
+            preserve_backup = True
+            if output_path.exists():
+                _replace_export_path(output_path, backup)
+            publication_attempted = True
             _replace_export_path(staged, output_path)
-        except OSError as publication_error:
-            if backup.exists():
-                try:
+        except BaseException as publication_error:
+            try:
+                # A missing staged directory proves that its rename completed,
+                # even if the call was interrupted before returning to Python.
+                if publication_attempted and not staged.exists() and output_path.exists():
+                    shutil.rmtree(output_path)
+                if backup.exists():
                     _replace_export_path(backup, output_path)
-                except Exception as error:
-                    preserve_backup = True
-                    failure = _publication_error(output_path, publication_error, recovery=backup)
-                    failure.args = (str(failure) + QCoreApplication.translate("exporter", "\nАвтоматическое восстановление не удалось: {0}").format(error),)
-                    raise failure from error
-            raise _publication_error(output_path, publication_error) from publication_error
+            except BaseException as rollback_error:
+                failure = _publication_error(output_path, publication_error, recovery=backup)
+                failure.args = (str(failure) + QCoreApplication.translate("exporter", "\nАвтоматическое восстановление не удалось: {0}").format(rollback_error),)
+                if not isinstance(publication_error, Exception):
+                    publication_error.add_note(str(failure))
+                    raise publication_error from rollback_error
+                if not isinstance(rollback_error, Exception):
+                    rollback_error.add_note(str(failure))
+                    raise
+                raise failure from rollback_error
+            preserve_backup = False
+            if isinstance(publication_error, OSError):
+                raise _publication_error(output_path, publication_error) from publication_error
+            raise
+        preserve_backup = False
         return result
     finally:
-        if not preserve_backup:
-            # Only our verified staging directory is ever removed recursively.
-            if temporary.parent != output_path.parent or not temporary.name.startswith(".sl-export-"):
-                raise OSError(QCoreApplication.translate("exporter", "Некорректная временная папка экспорта"))
-            failed = sys.exc_info()[0] is not None
-            try:
-                shutil.rmtree(temporary)
-            except OSError as error:
-                # A cleanup failure must not hide the actual publish/rollback
-                # error. Never touch OUTPUT to make staging cleanup succeed.
-                if not failed:
-                    raise OSError(QCoreApplication.translate("exporter", "Новый output_ru опубликован, но не удалось удалить временную папку: {0}\nЗакройте использующую её программу.\nДетали: {1}").format(temporary, error)) from error
+        maintenance.finish(not preserve_backup)
 
 
 def export_to_directory(new_en_path, ru_index, output_path, *, documents=None, rows=(), source_prefix="",
-                        confirm_overwrite=None):
+                        confirm_overwrite=None, target_language=DEFAULT_TARGET_LANGUAGE, cleanup_warning=None):
     """Standalone export: stage fully, replace exact output files, leave other files alone."""
+    target_language = get_target_language(target_language).id
     from .deployment import target_file, file_hash
 
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=".sl-export-", dir=output_path.parent)).resolve()
+    maintenance = ExportStaging(output_path.parent, cleanup_warning)
+    temporary = maintenance.path
     staged, backup = temporary / "result", temporary / "previous"
     keep_backup = False
     try:
         result = _build_russian_localization(Path(new_en_path), ru_index, staged, documents=documents,
-                                             rows=rows, source_prefix=source_prefix)
+                                             rows=rows, source_prefix=source_prefix, target_language=target_language)
         names = [path.relative_to(staged).as_posix() for path in staged.rglob("*") if path.is_file()]
         expected = {}
         for name in names:
@@ -114,10 +123,13 @@ def export_to_directory(new_en_path, ru_index, output_path, *, documents=None, r
                 missing.append(path)
                 path = path.parent
             for path in reversed(missing):
-                path.mkdir()
+                # Record intent first; mkdir may complete before an interrupt.
                 created.append(path)
+                path.mkdir()
 
         try:
+            # Fail closed: only a completed publication/rollback permits cleanup.
+            keep_backup = True
             for name in names:
                 destination = target_file(output_path, name)
                 digest = file_hash(destination) if destination.is_file() else None
@@ -127,34 +139,47 @@ def export_to_directory(new_en_path, ru_index, output_path, *, documents=None, r
                 if digest is not None:
                     saved = backup / name
                     saved.parent.mkdir(parents=True, exist_ok=True)
-                    _replace_export_path(destination, saved)
+                    # Record moves before calling into the OS; rollback checks
+                    # which renames actually completed instead of trusting returns.
                     moved.append((saved, destination))
-                _replace_export_path(staged / name, destination)
-                written.append(destination)
-        except Exception as error:
+                    _replace_export_path(destination, saved)
+                source = staged / name
+                written.append((source, destination))
+                _replace_export_path(source, destination)
+        except BaseException as error:
             try:
-                for path in reversed(written):
-                    path.unlink()
+                for source, path in reversed(written):
+                    # Do not remove a destination unless the staged file moved.
+                    if not source.exists() and path.exists():
+                        path.unlink()
                 for saved, destination in reversed(moved):
-                    _replace_export_path(saved, destination)
+                    if saved.exists():
+                        _replace_export_path(saved, destination)
                 for path in reversed(created):
-                    path.rmdir()
-            except Exception as rollback_error:
-                keep_backup = True
-                raise OSError(QCoreApplication.translate("exporter", "Экспорт не завершён. Резервные файлы для восстановления: {0}\nОшибка публикации: {1}\nОшибка отката: {2}").format(backup, error, rollback_error)) from error
-            raise OSError(QCoreApplication.translate("exporter", "Не удалось опубликовать экспорт. Предыдущие файлы сохранены.\nПроверьте права доступа и закройте программы, использующие папку.\n{0}\n{1}").format(output_path, error)) from error
+                    if path.exists():
+                        path.rmdir()
+            except BaseException as rollback_error:
+                failure = OSError(QCoreApplication.translate("exporter", "Экспорт не завершён. Резервные файлы для восстановления: {0}\nНе удалось сохранить новые файлы: {1}\nНе удалось восстановить прежние файлы: {2}").format(backup, error, rollback_error))
+                if not isinstance(error, Exception):
+                    error.add_note(str(failure))
+                    raise error from rollback_error
+                if not isinstance(rollback_error, Exception):
+                    rollback_error.add_note(str(failure))
+                    raise
+                raise failure from error
+            keep_backup = False
+            if not isinstance(error, Exception):
+                raise
+            raise OSError(QCoreApplication.translate("exporter", "Не удалось сохранить файлы экспорта. Предыдущие файлы сохранены.\nПроверьте права доступа и закройте программы, использующие папку.\n{0}\n{1}").format(output_path, error)) from error
+        keep_backup = False
         return result
     finally:
-        if not keep_backup:
-            failed = sys.exc_info()[0] is not None
-            try:
-                shutil.rmtree(temporary)
-            except OSError as error:
-                if not failed:
-                    raise OSError(QCoreApplication.translate("exporter", "Публикация завершена или отменена, но временная папка занята: {0}\n{1}").format(temporary, error)) from error
+        maintenance.finish(not keep_backup)
 
 
-def _build_russian_localization(new_en_path, ru_index, output_path, *, documents=None, rows=(), source_prefix=""):
+def _build_russian_localization(new_en_path, ru_index, output_path, *, documents=None, rows=(), source_prefix="",
+                                target_language=DEFAULT_TARGET_LANGUAGE):
+    language = get_target_language(target_language)
     missing_keys = []
     output_path.mkdir(parents=True, exist_ok=False)
     documents = documents if documents is not None else read_documents(new_en_path)
@@ -169,10 +194,10 @@ def _build_russian_localization(new_en_path, ru_index, output_path, *, documents
         source_relative = Path(source_prefix) / relative_path
         if source_relative.is_absolute() or source_relative.drive or ".." in source_relative.parts:
             raise ValueError(QCoreApplication.translate("exporter", "Путь localisation выходит за пределы экспорта"))
-        russian_relative_path = english_to_russian_path(source_relative)
+        russian_relative_path = english_to_target_path(source_relative, language.id)
         identity = russian_relative_path.as_posix().casefold()
         if identity in outputs:
-            raise ValueError(QCoreApplication.translate("exporter", "Несколько исходных файлов преобразуются в один RU-файл: {0}").format(russian_relative_path))
+            raise ValueError(QCoreApplication.translate("exporter", "Несколько исходных файлов преобразуются в один файл перевода: {0}").format(russian_relative_path))
         outputs.add(identity)
         russian_file = output_path / russian_relative_path
         russian_file.parent.mkdir(parents=True, exist_ok=True)
@@ -180,7 +205,7 @@ def _build_russian_localization(new_en_path, ru_index, output_path, *, documents
         for element in document.elements:
             raw = element.raw
             if element.kind == "HEADER":
-                output_lines.append(re.sub(r"l_english(?=:)", "l_russian", raw, count=1))
+                output_lines.append(re.sub(r"l_english(?=:)", language.header.removesuffix(":"), raw, count=1))
                 continue
             if element.kind not in ("ENTRY", "DISABLED_ENTRY"):
                 output_lines.append(raw)

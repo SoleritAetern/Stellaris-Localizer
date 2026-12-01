@@ -50,7 +50,7 @@ def upgrade_disabled_shadows(project):
     if any(row["key"] in shadow_keys and row.get("translation_origin") == "initial_ru" for row in rows):
         root = project.snapshot_path("initial_ru")
         if root is not None:
-            ru_index = build_key_index(parse_localization_folder(root, "russian")[1])
+            ru_index = build_key_index(parse_localization_folder(root, project.target_language)[1])
     for row in rows:
         if row["section"] != "CURRENT" or row["key"] not in shadow_keys:
             continue
@@ -84,13 +84,14 @@ def upgrade_normalization(project):
         if folder is None:
             indexes[name] = {}
             continue
-        _, entries = parse_localization_folder(folder, "russian" if name == "initial_ru" else "english")
+        _, entries = parse_localization_folder(folder, project.target_language if name == "initial_ru" else "english")
         indexes[name] = build_key_index(entries)
         if name == "new_en":
             new_entries = entries
     results = compare_indexes(indexes["old_en"], indexes["new_en"], indexes["initial_ru"],
                               has_old_source=project.snapshot_path("old_en") is not None)
-    templates = build_localization_rows(new_entries, indexes["old_en"], indexes["new_en"], indexes["initial_ru"], results)
+    templates = build_localization_rows(new_entries, indexes["old_en"], indexes["new_en"], indexes["initial_ru"], results,
+                                        target_language=project.target_language)
     results_by_key = {result["key"]: result for result in results}
     existing = {(row["new_file"], row["new_line"]): row for row in project.entries if row["section"] == "CURRENT"}
     used = set()

@@ -2,43 +2,129 @@
 
 from PySide6.QtCore import QCoreApplication
 
-from PySide6.QtCore import QEvent, QObject, Qt, Slot
-from PySide6.QtGui import QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QTimer, Slot
+from PySide6.QtGui import QCursor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QTabBar, QToolButton, QGraphicsOpacityEffect
 from shiboken6 import isValid
 
 from . import theme
+from .file_dirty import file_identity
+from .callout_tooltip import show_tooltip, hide_tooltip
+
+
+class DisabledFilterTooltip(QObject):
+    """Local tooltip delay using enter/leave, which disabled widgets receive."""
+
+    def __init__(self, button):
+        super().__init__(button)
+        self.button = button
+        button.setProperty("_calloutTooltipManual", True)
+        self.shown = False
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(350)
+        self.timer.timeout.connect(self.show_tooltip)
+        button.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind in (QEvent.Type.Leave, QEvent.Type.Hide,
+                    QEvent.Type.EnabledChange, QEvent.Type.WindowDeactivate):
+            self.timer.stop()
+            if self.shown:
+                hide_tooltip(self.button)
+                self.shown = False
+        elif not watched.isEnabled():
+            if kind == QEvent.Type.Enter:
+                self.timer.start()
+            elif kind == QEvent.Type.ToolTip:
+                # Suppress Qt's separate default-delay tooltip event.
+                return True
+        return super().eventFilter(watched, event)
+
+    def show_tooltip(self):
+        button = self.button
+        position = QCursor.pos()
+        if (not button.isEnabled() and button.isVisible()
+                and button.window().isActiveWindow()
+                and button.rect().contains(button.mapFromGlobal(position))):
+            show_tooltip(button, button.toolTip(), button.rect())
+            self.shown = True
 
 
 class QuietTabBar(QTabBar):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, file_dirty=None):
         super().__init__(parent)
+        self.file_dirty = file_dirty
         self.setMouseTracking(True)
         self.hovered = -1
         self.currentChanged.connect(self.refresh_close_buttons)
         self.tabMoved.connect(self.refresh_close_buttons)
+        if file_dirty is not None:
+            file_dirty.fileChanged.connect(self.file_changed)
+
+    def tab_is_dirty(self, index):
+        data = self.tabData(index) or {}
+        files = data.get("files")
+        if (self.file_dirty is None or not files or data.get("pinned")
+                or data.get("kind") == "glossary" or data.get("source", "mod") != "mod"):
+            return False
+        return self.file_dirty.is_dirty(files[0]) if len(files) == 1 else self.file_dirty.any_dirty(files)
+
+    def file_changed(self, path, dirty):
+        for index in range(self.count()):
+            data = self.tabData(index) or {}
+            files = data.get("files")
+            if (files is not None and data.get("source", "mod") == "mod"
+                    and any(file_identity(file) == path for file in files)):
+                self.refresh_close_button(index)
 
     def refresh_close_buttons(self, *args):
         for index in range(self.count()):
-            for side in (QTabBar.ButtonPosition.LeftSide, QTabBar.ButtonPosition.RightSide):
-                button = self.tabButton(index, side)
-                if button is not None:
-                    if (self.tabData(index) or {}).get("pinned"):
-                        self.setTabButton(index, side, None)
-                        button.deleteLater()
-                        continue
-                    # Reserve the close button's space so hover never resizes tabs.
-                    effect = button.graphicsEffect()
-                    if effect is None:
-                        effect = QGraphicsOpacityEffect(button)
-                        button.setGraphicsEffect(effect)
-                    visible = index in (self.currentIndex(), self.hovered)
-                    effect.setOpacity(1.0 if visible else 0.0)
-                    button.setEnabled(visible)
+            self.refresh_close_button(index)
+
+    def refresh_close_button(self, index):
+        dirty = self.tab_is_dirty(index)
+        for side in (QTabBar.ButtonPosition.LeftSide, QTabBar.ButtonPosition.RightSide):
+            button = self.tabButton(index, side)
+            if button is not None:
+                if (self.tabData(index) or {}).get("pinned"):
+                    self.setTabButton(index, side, None)
+                    button.deleteLater()
+                    continue
+                if button.property("quietTabDirty") is None:
+                    button.installEventFilter(self)
+                button.setProperty("quietTabDirty", dirty)
+                # Use the existing native close button and its reserved space.
+                # Dirty dots stay visible even on inactive, unhovered tabs.
+                effect = button.graphicsEffect()
+                if effect is None:
+                    effect = QGraphicsOpacityEffect(button)
+                    button.setGraphicsEffect(effect)
+                visible = dirty or index in (self.currentIndex(), self.hovered)
+                effect.setOpacity(1.0 if visible else 0.0)
+                button.setEnabled(visible)
+                button.update()
+
+    def eventFilter(self, watched, event):
+        if watched.property("quietTabDirty"):
+            if event.type() == QEvent.Type.Paint and not watched.underMouse():
+                painter = QPainter(watched)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.color("icon.workspace_close"))
+                painter.drawEllipse(QRectF(watched.rect()).center(), 2.5, 2.5)
+                painter.end()
+                return True
+            if event.type() in (QEvent.Type.Enter, QEvent.Type.Leave):
+                watched.update()
+        # Hovered dirty buttons and all saved buttons keep native painting and
+        # mouse handling, including the original tabCloseRequested connection.
+        return super().eventFilter(watched, event)
 
     def setTabData(self, index, data):
         super().setTabData(index, data)
-        self.refresh_close_buttons()
+        self.refresh_close_button(index)
 
     def tabInserted(self, index):
         super().tabInserted(index)
@@ -53,6 +139,27 @@ class QuietTabBar(QTabBar):
         self.hovered = -1
         self.refresh_close_buttons()
         super().leaveEvent(event)
+
+
+class ChangeMarkersButton(QToolButton):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("changeMarkersButton")
+        self.setToolTip(QCoreApplication.translate("workspace_chrome", "Показывать метки изменений"))
+        self.setAccessibleName(self.toolTip())
+        self.setCheckable(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFixedSize(28, 26)
+        pixmap = QPixmap(36, 36)
+        pixmap.setDevicePixelRatio(2)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setPen(QPen(theme.color("icon.default"), 1.4))
+        painter.drawLine(13, 3, 13, 15)
+        for y, width in ((5, 6), (9, 4), (13, 6)):
+            painter.drawLine(4, y, 4 + width, y)
+        painter.end()
+        self.setIcon(QIcon(pixmap))
 
 
 class SplitButton(QToolButton):
@@ -94,6 +201,7 @@ class WorkspaceStatus(QFrame):
         self._active = True
         self._connections = []
         self.setObjectName("workspaceStatus")
+        self.setProperty("tooltipPlacement", "top")
         self.setFixedHeight(22)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(7, 0, 7, 0)
@@ -105,7 +213,7 @@ class WorkspaceStatus(QFrame):
         layout.addWidget(QLabel("·"))
         self.saved = QLabel()
         layout.addWidget(self.saved)
-        self.flags = [self.needs_attention(row) for row in window.model.rows]
+        self.flags = [self.needs_attention(number) for number in range(len(window.model.rows))]
         self.count = sum(self.flags)
         self._connections = [
             window.model.dataChanged.connect(self.rows_changed),
@@ -167,15 +275,15 @@ class WorkspaceStatus(QFrame):
             self.reposition()
         return super().eventFilter(watched, event)
 
-    @staticmethod
-    def needs_attention(row):
-        return row.get("section") == "CURRENT" and row.get("translation_status") not in ("OK", "NONE")
+    def needs_attention(self, number):
+        return (self.window.model.rows[number].get("section") == "CURRENT"
+                and self.window.model.needs_attention(number))
 
     def rows_changed(self, first, last, roles=None):
         if not self._alive():
             return
         for number in range(first.row(), last.row() + 1):
-            value = self.needs_attention(self.window.model.rows[number])
+            value = self.needs_attention(number)
             self.count += int(value) - int(self.flags[number])
             self.flags[number] = value
         self.update_count()

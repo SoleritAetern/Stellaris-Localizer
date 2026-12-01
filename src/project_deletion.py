@@ -83,7 +83,7 @@ def validate_project_deletion(entry, *, active_project=None):
     Project._validate(document)
     expected_id = entry.get("project_id")
     if expected_id is not None and UUID(expected_id) != UUID(document["project_id"]):
-        _reject(QCoreApplication.translate("project_deletion", "UUID project.slproj не совпадает с выбранным проектом из недавних."))
+        _reject(QCoreApplication.translate("project_deletion", "Файл project.slproj относится к другому проекту, а не к выбранному в списке недавних."))
     if active_project is not None and (
         document["project_id"] == active_project.project_id
         or active_project.root.resolve().is_relative_to(root)
@@ -98,7 +98,7 @@ def validate_project_deletion(entry, *, active_project=None):
         path = Path(value)
         path = (path if path.is_absolute() else root / path).resolve()
         if path == root or path.is_relative_to(root):
-            _reject(QCoreApplication.translate("project_deletion", "Удаление затронет исходную папку или Deploy: {0}").format(path))
+            _reject(QCoreApplication.translate("project_deletion", "Удаление затронет исходную папку или папку мода перевода: {0}").format(path))
         # A project manifest placed in the mod root must not authorize deleting the mod.
         if root in path.parents and any(p.name.casefold() in ("mod", "mods", "localisation", "localization") for p in path.parents):
             _reject(QCoreApplication.translate("project_deletion", "Нельзя удалить корень мода."))
@@ -109,7 +109,7 @@ def validate_project_deletion(entry, *, active_project=None):
         for name in ("new_en", "old_en", "initial_ru", "stellaris", "deploy_ru", "source_mod_root", "deploy_mod_root"):
             path = active_project.resolve_path(name)
             if path is not None and path.resolve().is_relative_to(root):
-                _reject(QCoreApplication.translate("project_deletion", "Папка используется открытым проектом как источник или Deploy."))
+                _reject(QCoreApplication.translate("project_deletion", "Открытый проект использует эту папку для исходных файлов или загрузки в мод перевода."))
 
     def walk_error(error):
         raise error

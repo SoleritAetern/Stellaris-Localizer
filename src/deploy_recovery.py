@@ -15,6 +15,7 @@ from PySide6.QtCore import QCoreApplication, QIODevice, QLockFile, QSaveFile
 
 from .deployment import MANIFEST_NAME, file_hash, load_manifest, target_file
 from .exporter import build_ru_index_from_rows, build_russian_localization
+from .languages import get_target_language
 from .recent_projects import path_identity
 
 
@@ -23,6 +24,7 @@ def _digest(data):
 
 
 def foreign_manifest(project):
+    language = get_target_language(project.target_language)
     target = project.validate_deploy_path()
     manifest = target_file(target, MANIFEST_NAME)
     try:
@@ -32,28 +34,30 @@ def foreign_manifest(project):
     document = json.loads(payload.decode("utf-8"))
     owner = document["project_id"]
     UUID(owner)
-    files, kinds = load_manifest(target, owner, with_kinds=True)
+    files, kinds = load_manifest(target, owner, with_kinds=True, target_language=language.id)
     if owner == project.project_id:
         return None
     if any(not Path(name).is_relative_to("localisation") for name in files):
-        raise ValueError(QCoreApplication.translate("deployment", "Manifest корня мода содержит файлы вне localisation"))
+        raise ValueError(QCoreApplication.translate("deployment", "Список файлов мода содержит пути вне папки localisation"))
     if manifest.read_bytes() != payload:
-        raise ValueError(QCoreApplication.translate("deploy_recovery", "Manifest изменился. Повторите проверку."))
+        raise ValueError(QCoreApplication.translate("deploy_recovery", "Список файлов мода изменился. Повторите проверку."))
     legacy = project.resolve_path("deploy_ru")
     if legacy is not None and (legacy / MANIFEST_NAME).exists():
-        raise ValueError(QCoreApplication.translate("deploy_recovery", "Найден дополнительный старый manifest Deploy. Автоматическая передача управления недоступна."))
+        raise ValueError(QCoreApplication.translate("deploy_recovery", "Найден дополнительный прежний список файлов для загрузки в мод перевода. Автоматически привязать папку к проекту нельзя."))
     return {"target": target, "owner_id": owner, "manifest": payload, "files": files, "kinds": kinds}
 
 
 def generated_names(project):
-    # Use the real exporter, not historical inventory or a second filename rule.
+    language = get_target_language(project.target_language)
+    # Exporter output determines takeover paths.
     with tempfile.TemporaryDirectory(prefix="sl-takeover-preview-") as temporary:
         root = Path(temporary)
         build_russian_localization(project.snapshot_path("new_en"), build_ru_index_from_rows(project.entries),
                                    root / "localisation", documents=project.documents,
-                                   rows=project.entries, source_prefix=project.current_source_prefix)
+                                   rows=project.entries, source_prefix=project.current_source_prefix,
+                                   target_language=language.id)
         return {path.relative_to(root).as_posix().casefold(): path.relative_to(root).as_posix()
-                for path in root.rglob("*_l_russian.yml")}
+                for path in root.rglob(language.file_pattern)}
 
 
 def prepare_takeover(project, lookup_owner):
@@ -65,7 +69,7 @@ def prepare_takeover(project, lookup_owner):
     if ownership["state"] == "owned":
         return dict(plan, owners=ownership["owners"])
     if ownership["state"] != "missing" or ownership["owner_id"] != plan["owner_id"]:
-        raise ValueError(QCoreApplication.translate("deploy_recovery", "Не удалось подтвердить отсутствие проекта-владельца. Передача управления отменена.\n{0}").format(ownership.get("detail", "")))
+        raise ValueError(QCoreApplication.translate("deploy_recovery", "Не удалось проверить, существует ли связанный проект. Привязка папки отменена.\n{0}").format(ownership.get("detail", "")))
     generated = generated_names(project)
     present, missing, changed, custom = {}, [], [], {}
     for name, old_hash in plan["files"].items():
@@ -77,7 +81,7 @@ def prepare_takeover(project, lookup_owner):
             continue
         kind = plan["kinds"].get(name, "GENERATED")
         if kind == "CUSTOM" and name.casefold() in generated:
-            raise ValueError(QCoreApplication.translate("deploy_recovery", "CUSTOM совпадает с файлом, который генерирует текущий проект: {0}. Передача управления остановлена, файлы не изменены.").format(name))
+            raise ValueError(QCoreApplication.translate("deploy_recovery", "Пользовательский файл занимает путь, по которому текущий проект создаёт локализацию: {0}. Привязка папки остановлена, файлы не изменены.").format(name))
         present[name] = digest
         if digest != old_hash:
             changed.append(name)
@@ -88,7 +92,7 @@ def prepare_takeover(project, lookup_owner):
     managed = {name.casefold() for name in plan["files"]}
     for name in project.custom_files:
         if name.casefold() not in managed and name.casefold() in generated:
-            raise ValueError(QCoreApplication.translate("deploy_recovery", "CUSTOM совпадает с файлом, который генерирует текущий проект: {0}. Передача управления остановлена, файлы не изменены.").format(name))
+            raise ValueError(QCoreApplication.translate("deploy_recovery", "Пользовательский файл занимает путь, по которому текущий проект создаёт локализацию: {0}. Привязка папки остановлена, файлы не изменены.").format(name))
     plan.update(project_id=project.project_id, project_path=project.file_path.resolve(),
                 project_hash=file_hash(project.file_path), generated=generated,
                 present=present, missing=missing, changed=changed, custom=custom)
@@ -109,7 +113,7 @@ def _write_bytes(path, data):
 
 def _check_target(plan):
     if target_file(plan["target"], MANIFEST_NAME).read_bytes() != plan["manifest"]:
-        raise ValueError(QCoreApplication.translate("deploy_recovery", "Manifest изменился. Повторите проверку."))
+        raise ValueError(QCoreApplication.translate("deploy_recovery", "Список файлов мода изменился. Повторите проверку."))
     for name in plan["files"]:
         path = target_file(plan["target"], name)
         try:
@@ -117,20 +121,20 @@ def _check_target(plan):
         except FileNotFoundError:
             current = None
         if current != plan["present"].get(name):
-            raise ValueError(QCoreApplication.translate("deploy_recovery", "Файл изменился после preview: {0}. Повторите проверку.").format(name))
+            raise ValueError(QCoreApplication.translate("deploy_recovery", "Файл изменился после предварительного просмотра: {0}. Повторите проверку.").format(name))
 
 
 def accept_takeover(project, plan, lookup_owner):
     """Call only after explicit confirmation. Revalidate before any publication."""
+    project.ensure_takeover_supported()
     if "owners" in plan:
-        raise ValueError(QCoreApplication.translate("deploy_recovery", "Проект-владелец найден. Передача управления недоступна."))
+        raise ValueError(QCoreApplication.translate("deploy_recovery", "Найден проект, связанный с папкой перевода. Привязать её к текущему проекту нельзя."))
     if (project.project_id != plan["project_id"] or project.file_path.resolve() != plan["project_path"]
             or path_identity(project.validate_deploy_path()) != path_identity(plan["target"])):
         raise ValueError(QCoreApplication.translate("deploy_recovery", "Проект или папка перевода изменились. Повторите проверку."))
-    # Includes fresh owner discovery, exporter output paths and target hashes.
     fresh = prepare_takeover(project, lookup_owner)
     if fresh != plan:
-        raise ValueError(QCoreApplication.translate("deploy_recovery", "Данные изменились после preview. Повторите проверку."))
+        raise ValueError(QCoreApplication.translate("deploy_recovery", "Данные изменились после предварительного просмотра. Повторите проверку."))
     path = project.file_path.resolve()
     lock = QLockFile(str(path) + ".lock")
     lock.setStaleLockTime(0)
@@ -141,7 +145,7 @@ def accept_takeover(project, plan, lookup_owner):
         old_project = path.read_bytes()
         if (_digest(old_project) != plan["project_hash"] or project._saved_path != path
                 or project._saved_fingerprint != plan["project_hash"]):
-            raise ValueError(QCoreApplication.translate("deploy_recovery", "Проект на диске изменился. Передача управления отменена."))
+            raise ValueError(QCoreApplication.translate("deploy_recovery", "Проект на диске изменился. Привязка папки отменена."))
         _check_target(plan)
         # Rollback bytes stay in memory. Only existing CUSTOM files get durable
         # copies, through the same verified store used by normal Deploy.
@@ -161,7 +165,7 @@ def accept_takeover(project, plan, lookup_owner):
         manifest_payload = (json.dumps(next_manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         ownership = lookup_owner(plan["target"])
         if ownership["state"] != "missing" or ownership.get("owner_id") != plan["owner_id"]:
-            raise ValueError(QCoreApplication.translate("deploy_recovery", "Данные изменились после preview. Повторите проверку."))
+            raise ValueError(QCoreApplication.translate("deploy_recovery", "Данные изменились после предварительного просмотра. Повторите проверку."))
         _check_target(plan)
         # Narrow metadata write: no history rotation, source cleanup or schema change.
         _write_bytes(path, payload)
@@ -170,15 +174,16 @@ def accept_takeover(project, plan, lookup_owner):
         _write_bytes(target_file(plan["target"], MANIFEST_NAME), manifest_payload)
         # QSaveFile commit is the last fallible publication. On its failure the
         # old manifest is intact, so reverting the project cannot orphan an owner.
-    except Exception as error:
+    except BaseException as error:
+        # Keep project metadata consistent when publication is interrupted too.
         if project_written:
             try:
                 _write_bytes(path, old_project)
-            except Exception as rollback_error:
+            except BaseException as rollback_error:
                 # Target owner is still old; keep memory in sync with saved metadata.
                 project.custom_files = records
                 project._saved_fingerprint = _digest(payload)
-                raise OSError(QCoreApplication.translate("deploy_recovery", "Не удалось откатить metadata проекта. Старый manifest и файлы перевода не изменены; подготовленные CUSTOM сохранены в проекте.")) from rollback_error
+                raise OSError(QCoreApplication.translate("deploy_recovery", "Не удалось восстановить прежние сведения о проекте. Прежний список управляемых файлов и файлы перевода не изменены; подготовленные копии пользовательских файлов сохранены в проекте.")) from rollback_error
         raise
     finally:
         lock.unlock()

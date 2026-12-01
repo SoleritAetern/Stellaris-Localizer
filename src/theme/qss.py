@@ -42,17 +42,55 @@ def build_stylesheet(palette: Palette, close_icon: str, workspace_close_icon: st
     return f"""
         QMainWindow, QWidget#startWindow {{ background: {css('surface.window')}; }}
         QDialog {{ background: {css('surface.popover')}; }}
+        QMessageBox#confirmationDialog {{ background: {css('surface.popover')}; }}
+        QMessageBox#confirmationDialog QLabel {{ color: {css('text.primary')}; background: transparent; }}
+        QMessageBox#confirmationDialog QLabel#qt_msgbox_informativelabel {{ color: {css('text.secondary')}; }}
+        QMessageBox#confirmationDialog QPushButton {{ min-width: 80px; padding: 5px 12px;
+            border: 1px solid {css('border.subtle')}; }}
+        QMessageBox#confirmationDialog[unsavedChanges="true"] QLabel#qt_msgbox_label {{
+            font-size: 14px; font-weight: 600;
+        }}
+        QMessageBox#confirmationDialog[unsavedChanges="true"] QPushButton {{ padding: 6px 12px; }}
+        QMessageBox#confirmationDialog[unsavedChanges="true"] QPushButton:hover {{
+            background: {css('surface.hover')}; border-color: {css('border.hover')};
+        }}
+        QMessageBox#confirmationDialog[unsavedChanges="true"] QPushButton:pressed {{
+            background: {css('surface.pressed')};
+        }}
+        QMessageBox#confirmationDialog[unsavedChanges="true"] QPushButton#confirmationDiscard {{
+            color: {css('action.danger.text')};
+        }}
+        QMessageBox#confirmationDialog[unsavedChanges="true"] QPushButton#confirmationSave {{
+            background: {css('action.primary.bg')}; border-color: {css('border.hover')};
+        }}
+        QMessageBox#confirmationDialog[unsavedChanges="true"] QPushButton#confirmationSave:hover {{
+            background: {css('surface.selected')};
+        }}
+        QMessageBox#confirmationDialog[unsavedChanges="true"] QPushButton#confirmationSave:pressed {{
+            background: {css('surface.pressed')};
+        }}
+        QMessageBox#confirmationDialog[unsavedChanges="true"] QPushButton:focus,
+        QMessageBox#confirmationDialog[unsavedChanges="true"] QPushButton#confirmationSave:focus {{
+            border-color: {css('border.focus')};
+        }}
         QTextBrowser[role="documentation"] {{
             background: {css('surface.popover')}; color: {css('text.primary')}; border: none;
             selection-background-color: {css('selection.text.bg')}; selection-color: {css('selection.text.fg')};
         }}
         QWidget#activityBar {{ background: {css('surface.sidebar')}; }}
-        QStackedWidget#sidebarStack, QFrame#workspaceSurface, QFrame#bottomSurface {{
+        QFrame#workspaceSurface, QFrame#bottomSurface {{
             border: 1px solid {css('border.subtle')}; border-radius: {radius}px;
             margin: {gap // 2}px; padding: 0;
             background: {css('surface.sidebar')};
         }}
-        QStackedWidget#sidebarStack {{ background: {css('surface.sidebar')}; }}
+        QFrame#workspaceSurface {{ margin-top: 0; }}
+        QStackedWidget#sidebarStack {{
+            border: 1px solid {css('border.subtle')};
+            border-top-left-radius: 0; border-bottom-left-radius: 0;
+            border-top-right-radius: {radius}px; border-bottom-right-radius: {radius}px;
+            margin: 0 {gap // 2}px 0 0; padding: 0;
+            background: {css('surface.sidebar')};
+        }}
         QFrame#localFind {{ background: {css('surface.control')}; border: 1px solid {css('border.subtle')}; border-radius: {radius}px; }}
         QFrame#localFind QToolButton {{ color: {css('text.primary')}; border: none; padding: 3px; }}
         QFrame#localFind QToolButton:hover {{ background: {css('surface.hover')}; }}
@@ -60,8 +98,9 @@ def build_stylesheet(palette: Palette, close_icon: str, workspace_close_icon: st
         QFrame#workspaceStatus QLabel {{ color: {css('text.secondary')}; font-size: 11px; }}
         QPushButton#attentionCount {{ color: {css('text.secondary')}; background: transparent; padding: 1px 6px; font-size: 11px; }}
         QPushButton#attentionCount:hover {{ color: {css('text.primary')}; background: {css('surface.control')}; }}
-        QToolButton#splitPanelButton {{ border: none; border-radius: 4px; background: transparent; }}
-        QToolButton#splitPanelButton:hover, QToolButton#splitPanelButton:checked {{ background: {css('surface.selected')}; }}
+        QToolButton#splitPanelButton, QToolButton#changeMarkersButton {{ border: none; border-radius: 4px; background: transparent; }}
+        QToolButton#splitPanelButton:hover, QToolButton#splitPanelButton:checked,
+        QToolButton#changeMarkersButton:hover, QToolButton#changeMarkersButton:checked {{ background: {css('surface.selected')}; }}
         QLabel[role="muted"], QLabel[role="section"] {{ color: {css('text.secondary')}; }}
         QLabel[role="hoverCaption"] {{
             color: {css('text.secondary')}; background: {css('surface.popover')};
@@ -144,6 +183,9 @@ def build_stylesheet(palette: Palette, close_icon: str, workspace_close_icon: st
             border: none; border-bottom: 2px solid transparent; padding: 4px 7px; }}
         QPushButton[role="filter"]:hover {{ background: {css('surface.control')}; color: {css('text.primary')}; }}
         QPushButton[role="filter"]:checked {{ background: transparent; color: {css('text.primary')}; border-bottom-color: {css('action.accent')}; }}
+        QPushButton[role="filter"][filter_mode="ENGLISH_TEXT"]:disabled {{
+            background: {css('surface.window')}; color: {css('text.disabled')}; border-bottom-color: transparent;
+        }}
         QPushButton[role="primary"] {{ background: {css('action.primary.bg')}; }}
         QPushButton[role="primary"]:hover {{ background: {css('surface.hover')}; }}
         QPushButton[role="secondary"] {{ border-color: {css('border.subtle')}; }}
@@ -201,5 +243,10 @@ def build_stylesheet(palette: Palette, close_icon: str, workspace_close_icon: st
         QScrollBar::handle:hover {{ background: {css('scrollbar.hover')}; }}
         QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
         QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
-        QToolTip, QLabel#scrollPositionTip {{ background: {css('surface.popover')}; color: {css('text.primary')}; border: 1px solid {css('border.subtle')}; padding: 4px; }}
+        QToolTip {{
+            background: {css('tooltip.bg')}; color: {css('tooltip.fg')};
+            border: 1px solid {css('tooltip.border')}; border-radius: 6px;
+            padding: 7px 9px; font-family: "Segoe UI"; font-size: 12px;
+        }}
+        QLabel#scrollPositionTip {{ background: {css('surface.popover')}; color: {css('text.primary')}; border: 1px solid {css('border.subtle')}; padding: 4px; }}
     """

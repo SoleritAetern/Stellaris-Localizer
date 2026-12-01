@@ -5,6 +5,7 @@ from PySide6.QtCore import QCoreApplication
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, QStandardPaths, Signal
+from .languages import DEFAULT_TARGET_LANGUAGE, get_target_language, is_valid_target_language
 
 
 class _SpellcheckChanges(QObject):
@@ -16,16 +17,18 @@ spellcheck_changes = _SpellcheckChanges()
 
 
 class AppSettings:
-    # Reuse the previous Start Window/wizard store and keys. No second store or
-    # destructive migration: existing view mode and default parent survive.
+    # The settings store and keys are shared with the project wizard.
     PROJECTS = "projects/parent_directory"
     MODS = "paths/stellaris_mod_directory"
     WORKSHOP = "paths/stellaris_workshop_directory"
     GAME = "paths/stellaris_game_directory"
     VIEW = "start/view_mode"
     UI_LANGUAGE = "ui_language"
+    TARGET_LANGUAGE = "projects/last_target_language"
+    CHANGE_MARKERS = "editor/show_change_markers"
     INITIALIZED = "setup/completed"
     SPELLCHECK_WORDS = "spellcheck/ru_user_words"
+    AUTO_CHECK_UPDATES = "updates/check_automatically"
 
     def __init__(self):
         self.store = QSettings("StellarisLocalizer", "StellarisLocalizer")
@@ -96,6 +99,28 @@ class AppSettings:
         self.sync()
 
     @property
+    def auto_check_updates(self):
+        return self.store.value(self.AUTO_CHECK_UPDATES, True, type=bool)
+
+    @property
+    def last_target_language(self):
+        value = self.store.value(self.TARGET_LANGUAGE, DEFAULT_TARGET_LANGUAGE)
+        return value if is_valid_target_language(value) else DEFAULT_TARGET_LANGUAGE
+
+    def set_last_target_language(self, language):
+        language = get_target_language(language).id
+        previous = self.store.value(self.TARGET_LANGUAGE)
+        self.store.setValue(self.TARGET_LANGUAGE, language)
+        try:
+            self.sync()
+        except OSError:
+            if previous is None:
+                self.store.remove(self.TARGET_LANGUAGE)
+            else:
+                self.store.setValue(self.TARGET_LANGUAGE, previous)
+            raise
+
+    @property
     def last_source_mod_root(self):
         return self._path("paths/source_mod_root")
 
@@ -129,16 +154,31 @@ class AppSettings:
         self.store.setValue(self.VIEW, mode if mode in ("grid", "list") else "grid")
         self.sync()
 
+    @property
+    def show_change_markers(self):
+        return self.store.value(self.CHANGE_MARKERS, True, type=bool)
+
+    def set_show_change_markers(self, enabled):
+        previous = self.show_change_markers
+        self.store.setValue(self.CHANGE_MARKERS, bool(enabled))
+        try:
+            self.sync()
+        except OSError:
+            self.store.setValue(self.CHANGE_MARKERS, previous)
+            raise
+
     def remember_source(self, path):
         self.store.setValue("paths/source_mod_root", str(path))
         self.sync()
 
-    def save(self, projects, mods, game, view, *, workshop=None, ui_language=None):
+    def save(self, projects, mods, game, view, *, workshop=None, ui_language=None, auto_check_updates=None):
         values = {self.PROJECTS: str(projects), self.MODS: str(mods) if mods else "",
                   self.WORKSHOP: str(workshop) if workshop else "",
                   self.GAME: str(game) if game else "", self.VIEW: view, self.INITIALIZED: True}
         if ui_language is not None:
             values[self.UI_LANGUAGE] = ui_language if ui_language in ("ru", "en") else "ru"
+        if auto_check_updates is not None:
+            values[self.AUTO_CHECK_UPDATES] = bool(auto_check_updates)
         for key, value in values.items():
             self.store.setValue(key, value)
         self.sync()

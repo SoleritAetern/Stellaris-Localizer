@@ -1,6 +1,5 @@
 """Shared read-only search; display limits belong to the UI, not match semantics."""
 
-import re
 from dataclasses import dataclass
 
 
@@ -12,45 +11,69 @@ def prepare_query(text, mode, *, case_sensitive=False):
     if len(query) >= 2 and query[0] == query[-1] == '"':
         query = query[1:-1]
     if mode == "auto":
-        # Cyrillic wins for mixed queries; numbers/punctuation default to EN.
-        mode = "ru" if re.search(r"[\u0400-\u052f]", query) else "en"
+        mode = "text"  # Compatibility for callers; no language heuristic.
     return query if case_sensitive else query.lower(), mode
 
 
 def is_working_ru(row):
-    """An actual current working translation, not copied source fallback."""
+    """A current editable target, including untranslated source fallbacks."""
     return (row.get("kind", "ENTRY") in ("ENTRY", "DISABLED_ENTRY")
-            and row.get("section", "CURRENT") == "CURRENT"
-            and row.get("translation_origin") not in ("en_fallback", "none")
-            and row.get("translation_state") != "untranslated")
+            and row.get("section", "CURRENT") == "CURRENT")
+
+
+def source_text(row):
+    return row.get("new_text") if row.get("new_text") is not None else row.get("old_text") or ""
+
+
+def target_text(row):
+    """Search presentation's target accessor; storage still uses the RU field."""
+    return row.get("ru_text") or ""
+
+
+def matching_fields(row, query, mode, *, case_sensitive=False):
+    """Neutral field roles, shared by matching and result presentation."""
+    if not query:
+        return ()
+    fields = []
+    if mode in ("key", "text_key"):
+        fields.append(("key", row.get("key") or ""))
+    if mode in ("text", "text_key", "ru"):
+        fields.append(("target", target_text(row)))
+    if mode in ("text", "text_key", "en"):
+        fields.append(("source", source_text(row)))
+    return tuple(field for field, text in fields
+                 if query in (text if case_sensitive else text.lower()))
 
 
 def localization_matches(sources, query, mode, *, working_ru_only=False, case_sensitive=False):
     """Yield exact keys before partial keys; callers stop at limit + 1.
 
-    Key mode must examine keys across the chosen sources before yielding partial
-    matches. Text modes can stop without traversing the remainder of the dataset.
+    Modes including keys examine exact keys across the chosen sources first.
+    The second pass combines partial-key/text matches once per entry. Text-only
+    modes can stop without traversing the remainder of the dataset.
     Vanilla's duplicate-definition display policy is retained.
     """
     if not query:
         return
     seen = set()
-    for exact in ((True, False) if mode == "key" else (None,)):
+    yielded = set()
+    for exact in ((True, False) if mode in ("key", "text_key") else (None,)):
         for source, rows in sources:
             if working_ru_only and (source != "mod" or mode != "ru"):
                 continue
             for row_index, row in enumerate(rows):
+                identity = (source, row_index)
+                if identity in yielded:
+                    continue
                 if working_ru_only and not is_working_ru(row):
                     continue
                 key = row.get("key") or ""
                 if not case_sensitive:
                     key = key.lower()
-                if mode == "key":
-                    matches = key == query if exact else query in key and key != query
+                if exact is True:
+                    matches = key == query
                 else:
-                    text = (row.get("ru_text") or "") if mode == "ru" else (
-                        row.get("new_text") if row.get("new_text") is not None else row.get("old_text") or "")
-                    matches = query in (text if case_sensitive else text.lower())
+                    matches = matching_fields(row, query, mode, case_sensitive=case_sensitive)
                 if not matches:
                     continue
                 if source == "stellaris":
@@ -59,6 +82,8 @@ def localization_matches(sources, query, mode, *, working_ru_only=False, case_se
                     if fingerprint in seen:
                         continue
                     seen.add(fingerprint)
+                if exact is True:
+                    yielded.add(identity)
                 yield source, row_index, row
 
 
@@ -95,12 +120,10 @@ def match_spans(original, query, *, case_sensitive=False):
 
 
 def full_replacement_matches(rows, text, *, case_sensitive=False):
-    """Read-only, unlimited query for a future replacement operation.
+    """Read-only, unlimited RU query for replacement planning.
 
-    Uses exactly the live RU search normalization, case matching and eligibility.
-    Never called during live search. Count entries with len(result), occurrences
-    with sum(match.occurrence_count for match in result). A future mutation must
-    revalidate each entry_id/text; displayed rows are never a replacement plan.
+    Uses live RU search normalization, case matching and eligibility.
+    Mutations must revalidate entry_id and text; displayed rows are not a plan.
     """
     query, mode = prepare_query(text, "ru", case_sensitive=case_sensitive)
     result = []

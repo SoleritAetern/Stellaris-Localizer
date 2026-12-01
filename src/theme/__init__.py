@@ -6,6 +6,7 @@ Renderers resolve colors when constructing their existing formats/layouts.
 
 from PySide6.QtCore import QTemporaryDir
 from PySide6.QtGui import QColor, QIcon, QPalette
+from PySide6.QtWidgets import QProxyStyle, QStyle
 
 from .dark import DARK
 from .roles import Role
@@ -17,6 +18,15 @@ SURFACE_PADDING = 6
 CONTROL_PADDING = "5px 9px"
 
 _palette = DARK
+
+
+class _TooltipDelayStyle(QProxyStyle):
+    """Keep Fusion behavior, with a shorter native tooltip wake-up delay."""
+
+    def styleHint(self, hint, option=None, widget=None, returnData=None):
+        if hint == QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
+            return 350
+        return super().styleHint(hint, option, widget, returnData)
 
 
 def css(role: Role) -> str:
@@ -52,8 +62,8 @@ def style_menu(menu):
 
 
 def apply_dark_theme(app):
-    """Apply the current palette before creating windows; retain the legacy API."""
-    app.setStyle("Fusion")
+    """Apply the current palette before creating windows."""
+    app.setStyle(_TooltipDelayStyle("Fusion"))
     palette = QPalette()
     for qt_role, role in {
         "Window": "surface.window", "WindowText": "text.primary",
@@ -62,7 +72,7 @@ def apply_dark_theme(app):
         "Highlight": "selection.row.bg", "HighlightedText": "selection.row.fg",
         "PlaceholderText": "text.placeholder", "Mid": "divider",
         "Dark": "surface.sidebar", "Light": "surface.hover",
-        "ToolTipBase": "surface.popover", "ToolTipText": "text.primary",
+        "ToolTipBase": "tooltip.bg", "ToolTipText": "tooltip.fg",
     }.items():
         palette.setColor(getattr(QPalette.ColorRole, qt_role), color(role))
     for role in (QPalette.ColorRole.Text, QPalette.ColorRole.WindowText, QPalette.ColorRole.ButtonText):
@@ -77,9 +87,11 @@ def apply_dark_theme(app):
     close_icon, workspace_close_icon = write_close_icons(_palette, assets.path())
     app.setStyleSheet(build_stylesheet(_palette, close_icon, workspace_close_icon,
                                       radius=RADIUS, gap=SURFACE_GAP, control_padding=CONTROL_PADDING))
+    from ..callout_tooltip import install_tooltips
+    install_tooltips(app)
 
 
-# Compatibility for external callers. Application renderers use semantic roles.
+# Compatibility aliases for external callers.
 WINDOW_BG = css('surface.window')
 SIDEBAR_BG = css('surface.sidebar')
 SURFACE_BG = css('surface.control')

@@ -4,8 +4,9 @@ from contextlib import contextmanager
 from bisect import bisect_left
 
 from PySide6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QModelIndex, QObject, QPersistentModelIndex, QRect, Qt, Signal
-from PySide6.QtGui import QPainter, QRegion
-from PySide6.QtWidgets import QAbstractItemView, QFrame, QStyle, QStyleOptionViewItem
+from PySide6.QtGui import QCursor, QPainter, QRegion
+from shiboken6 import isValid
+from PySide6.QtWidgets import QApplication, QAbstractItemView, QFrame, QStyle, QStyleOptionViewItem
 
 from .height_index import HeightIndex
 from .selection_occurrences import SelectionOccurrences
@@ -35,8 +36,11 @@ class LocalizationListView(QAbstractItemView):
         self._materialization_depth = 0
         self._switching_model = False
         self._model_connections = []
+        self._structure_anchor = None
         self._size_hint_connection = None
         self._pressed_action = None
+        self._copy_focus_widget = None
+        self._activating_pointer_editor = False
         self._hover_index = QPersistentModelIndex()
         self._hover_action = None
         self.en_selection = None
@@ -52,9 +56,20 @@ class LocalizationListView(QAbstractItemView):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setAutoScroll(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
+        self.change_overview = None
+
+    def configure_change_overview(self, supported, enabled):
+        from .change_overview import ChangeOverviewRuler
+
+        if self.change_overview is None:
+            # Reserve once, including when markers are hidden. Toggling must not
+            # change EN/RU wrapping or the scrollbar's native hit rectangle.
+            self.setViewportMargins(0, 0, ChangeOverviewRuler.WIDTH, 0)
+            self.change_overview = ChangeOverviewRuler(self, supported, enabled)
+            self.change_overview.reposition()
 
     def setWordWrap(self, enabled):
-        # Compatibility: the existing delegate owns text wrapping.
+        # The delegate owns text wrapping.
         self._word_wrap = bool(enabled)
 
     def wordWrap(self):
@@ -101,12 +116,14 @@ class LocalizationListView(QAbstractItemView):
         offset = min(max(0, offset), self._heights.heights[row] - 1)
         self.verticalScrollBar().setValue(self._heights.prefix(row) + offset)
 
-    def _rebuild_heights(self, anchor=None):
+    def _rebuild_heights(self, anchor=None, *, preserve_measured=False):
         """O(N) numeric setup only on model structure changes, never on resize."""
         if self._switching_model:
             return
         anchor = self._anchor() if anchor is None else anchor
         previous = dict(zip(self._heights.identities, self._heights.heights))
+        measured = ({identity for identity, generation in zip(self._heights.identities, self._measured)
+                     if generation == self._generation} if preserve_measured else set())
         identities, heights = [], []
         entry_rows = []
         model = self.model()
@@ -120,9 +137,11 @@ class LocalizationListView(QAbstractItemView):
                 identities.append(identity)
                 heights.append(previous.get(identity, estimate))
         self._heights = HeightIndex(identities, heights)
+        if self.change_overview is not None:
+            self.change_overview.invalidate_mapping()
         self._scroll_entry_rows = entry_rows
-        self._measured = [-1] * len(heights)
         self._generation += 1
+        self._measured = [self._generation if identity in measured else -1 for identity in identities]
         self._laying_out = True
         try:
             self.updateGeometries()
@@ -131,8 +150,22 @@ class LocalizationListView(QAbstractItemView):
             self._laying_out = False
         self.doItemsLayout()
 
-    def _structure_changed(self, *args):
-        self._rebuild_heights()
+    def _remember_structure_anchor(self, *args):
+        self._structure_anchor = self._anchor() if getattr(self.model(), "mode", None) == "ATTENTION" else None
+
+    def _rows_structure_changed(self, *args):
+        self._structure_changed(preserve_measured=getattr(self.model(), "mode", None) == "ATTENTION")
+
+    def _structure_changed(self, *args, preserve_measured=False):
+        overlay = getattr(self, "en_selection", None)
+        if overlay is not None:
+            # Filtering/reordering interrupts the gesture even if EN survives.
+            overlay._stop_drag()
+        detail = getattr(self, "detailed_diff", None)
+        if detail is not None:
+            detail.hide()
+        anchor, self._structure_anchor = self._structure_anchor, None
+        self._rebuild_heights(anchor, preserve_measured=preserve_measured)
 
     def setModel(self, model):
         self.dismiss_text_overlays()
@@ -144,15 +177,24 @@ class LocalizationListView(QAbstractItemView):
         if hasattr(delegate, "clear_height_cache"):
             delegate.clear_height_cache()
         self._switching_model = True
+        self._structure_anchor = None
         try:
             super().setModel(model)
         finally:
             self._switching_model = False
         if model is not None:
-            for signal in (model.layoutChanged, model.rowsInserted, model.rowsRemoved, model.rowsMoved):
+            for signal in (model.layoutChanged, model.rowsMoved):
                 signal.connect(self._structure_changed)
                 self._model_connections.append((signal, self._structure_changed))
+            for signal in (model.rowsAboutToBeInserted, model.rowsAboutToBeRemoved):
+                signal.connect(self._remember_structure_anchor)
+                self._model_connections.append((signal, self._remember_structure_anchor))
+            for signal in (model.rowsInserted, model.rowsRemoved):
+                signal.connect(self._rows_structure_changed)
+                self._model_connections.append((signal, self._rows_structure_changed))
         self._rebuild_heights()
+        if self.change_overview is not None:
+            self.change_overview.bind_model()
 
     def reset(self):
         self.dismiss_text_overlays()
@@ -194,10 +236,45 @@ class LocalizationListView(QAbstractItemView):
         if detail is not None:
             detail.hide()
 
+    def currentChanged(self, current, previous):
+        overlay = getattr(self, "en_selection", None)
+        if overlay is not None and overlay.index.isValid() and overlay.index != current:
+            overlay.dismiss()
+        detail = getattr(self, "detailed_diff", None)
+        if detail is not None and detail.index.isValid() and detail.index != current:
+            detail.hide()
+        super().currentChanged(current, previous)
+
+    def updateEditorGeometries(self):
+        super().updateEditorGeometries()
+        overlay = getattr(self, "en_selection", None)
+        if overlay is not None:
+            overlay.update_geometry()
+
+    def reveal_activation_line(self, editor, cursor):
+        # Only a partially clipped native text line needs a one-time correction.
+        # EN hit testing uses clean-text coordinates.
+        rect = editor.cursorRect(cursor).translated(editor.pos())
+        height = self.viewport().height()
+        if rect.height() > height:
+            return
+        delta = 0
+        if rect.top() < 0 <= rect.bottom():
+            delta = rect.top() - 6
+        elif rect.top() < height <= rect.bottom():
+            delta = rect.bottom() - height + 1 + 6
+        if delta:
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.value() + delta)
+
     def show_detailed_diff(self, index):
         if self.detailed_diff is None:
             self.detailed_diff = DetailedDiffPopover(self)
         self.detailed_diff.toggle(index)
+
+    def is_detailed_diff_open(self, index):
+        return (self.detailed_diff is not None and self.detailed_diff.isVisible()
+                and self.detailed_diff.index == index)
 
     def _text_area_at(self, index, point):
         delegate = self.itemDelegate()
@@ -207,28 +284,60 @@ class LocalizationListView(QAbstractItemView):
 
     def _select_english(self, index, event):
         target = QPersistentModelIndex(index)
-        self.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.ClearAndSelect)
-        if target.isValid():
-            if self.en_selection is None:
-                self.en_selection = EnglishSelectionOverlay(self)
-            self.en_selection.open(QModelIndex(target), event)
+        layout = self.itemDelegate().row_layout(self._option(index), index)
+        point = event.position().toPoint() - self.visualRect(index).topLeft() - layout.source.topLeft()
+        position = EnglishSelectionOverlay.current_position(
+            index.data(Qt.ItemDataRole.UserRole), layout, point,
+            on_character=event.type() == QEvent.Type.MouseButtonDblClick,
+        )
+        anchor = self._anchor()
+        self._activating_pointer_editor = True
+        try:
+            # Commit RU before showing EN: synchronous dataChanged/reset handlers
+            # dismiss overlays and may invalidate the clicked proxy index.
+            self.finish_editing()
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            if target.isValid():
+                self.selectionModel().setCurrentIndex(QModelIndex(target), QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            self.doItemsLayout()
+            self._restore_anchor(anchor)
+            if target.isValid():
+                if self.en_selection is None:
+                    self.en_selection = EnglishSelectionOverlay(self)
+                self.en_selection.open(QModelIndex(target), event, position)
+        finally:
+            self._activating_pointer_editor = False
         event.accept()
 
     def _edit_russian(self, index, event):
         target = QPersistentModelIndex(index)
-        self.dismiss_text_overlays()
-        self.setFocus(Qt.FocusReason.MouseFocusReason)
-        if not target.isValid():
-            return
-        self.selectionModel().setCurrentIndex(QModelIndex(target), QItemSelectionModel.SelectionFlag.ClearAndSelect)
-        if target.isValid():
-            self.edit(QModelIndex(target), QAbstractItemView.EditTrigger.AllEditTriggers, None)
-            delegate = self.itemDelegate()
-            editor = getattr(delegate, "editor", None)
-            if editor is not None and delegate.edit_index == target:
-                self.updateEditorGeometries()
-                forward_mouse(event, self.viewport(), editor.viewport())
-                editor.begin_pointer_drag()
+        delegate = self.itemDelegate()
+        layout = delegate.row_layout(self._option(index), index)
+        text_point = event.position().toPoint() - self.visualRect(index).topLeft() - layout.russian.topLeft()
+        anchor = self._anchor()
+        self._activating_pointer_editor = True
+        try:
+            self.dismiss_text_overlays()
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            if not target.isValid():
+                return
+            self.selectionModel().setCurrentIndex(QModelIndex(target), QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            if target.isValid():
+                self.edit(QModelIndex(target), QAbstractItemView.EditTrigger.AllEditTriggers, None)
+                editor = getattr(delegate, "editor", None)
+                if editor is not None and delegate.edit_index == target:
+                    # Settle the full draft height before hit testing or replaying
+                    # the press. Selection/current changes must keep this anchor.
+                    delegate.refresh_editor()
+                    self._restore_anchor(anchor)
+                    self.updateEditorGeometries()
+                    cursor = editor.cursorForPosition(text_point)
+                    editor.setTextCursor(cursor)
+                    forward_mouse(event, self.viewport(), editor.viewport(), text_point)
+                    self.reveal_activation_line(editor, cursor)
+                    editor.begin_pointer_drag()
+        finally:
+            self._activating_pointer_editor = False
         event.accept()
 
     def _action_at(self, point):
@@ -241,11 +350,27 @@ class LocalizationListView(QAbstractItemView):
     def hover_action(self, index):
         return self._hover_action if self._hover_index == index else None
 
+    def preserve_copy_focus(self, widget, event):
+        # Qt may move focus before delivering the viewport press. Keep a live
+        # draft/EN selection when that press only copies through a language label.
+        if event.reason() == Qt.FocusReason.MouseFocusReason and QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+            _, action = self._action_at(self.viewport().mapFromGlobal(QCursor.pos()))
+            if action in ("copy_source", "copy_translation"):
+                self._copy_focus_widget = widget
+                return True
+        return False
+
+    def _restore_copy_focus(self):
+        widget, self._copy_focus_widget = self._copy_focus_widget, None
+        if widget is not None and isValid(widget) and widget.isVisible():
+            widget.setFocus(Qt.FocusReason.MouseFocusReason)
+
     def mousePressEvent(self, event):
         index, action = self._action_at(event.position().toPoint())
         if event.button() == Qt.MouseButton.LeftButton and action:
             # Consume before QAbstractItemView can change the selection/current row.
             self._pressed_action = (QPersistentModelIndex(index), action)
+            self._restore_copy_focus()
             event.accept()
             return
         self._pressed_action = None
@@ -274,6 +399,7 @@ class LocalizationListView(QAbstractItemView):
             index, action = self._action_at(event.position().toPoint())
             if pressed == (QPersistentModelIndex(index), action):
                 self.rowActionRequested.emit(action, index)
+            self._restore_copy_focus()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -281,16 +407,24 @@ class LocalizationListView(QAbstractItemView):
     def mouseDoubleClickEvent(self, event):
         index, action = self._action_at(event.position().toPoint())
         if event.button() == Qt.MouseButton.LeftButton and action:
+            if action in ("comment", "diagnostics"):
+                # Qt sends a double-click instead of the second press. Keep
+                # its release on the same action path as a normal icon click.
+                self._pressed_action = (QPersistentModelIndex(index), action)
+            self._restore_copy_focus()
             event.accept()
             return
         area = self._text_area_at(index, event.position().toPoint())
         if event.button() == Qt.MouseButton.LeftButton and not event.modifiers() and area == "EN":
             self._select_english(index, event)
             return
+        if (event.button() == Qt.MouseButton.LeftButton and not event.modifiers()
+                and area == "RU" and index.flags() & Qt.ItemFlag.ItemIsEditable):
+            self._edit_russian(index, event)
+            return
         super().mouseDoubleClickEvent(event)
-        # Keep the existing delegate editor activation. Forward the initial
-        # double click so read-mode RU immediately selects a word/construction
-        # rather than leaving the whole translation selected by setEditorData.
+        # Forward the initial double click so the editor selects a word or construction, not the
+        # whole translation.
         delegate = self.itemDelegate()
         if (area == "RU" and event.button() == Qt.MouseButton.LeftButton
                 and getattr(delegate, "editor", None) is not None and delegate.edit_index == index):
@@ -298,6 +432,10 @@ class LocalizationListView(QAbstractItemView):
 
     def mouseMoveEvent(self, event):
         index, action = self._action_at(event.position().toPoint())
+        if action in ("copy_source", "copy_translation", "diff"):
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.viewport().unsetCursor()
         hovered = QPersistentModelIndex(index) if action else QPersistentModelIndex()
         if (hovered, action) != (self._hover_index, self._hover_action):
             previous = QModelIndex(self._hover_index)
@@ -310,6 +448,8 @@ class LocalizationListView(QAbstractItemView):
             super().mouseMoveEvent(event)
 
     def viewportEvent(self, event):
+        if event.type() == QEvent.Type.Leave:
+            self.viewport().unsetCursor()
         if event.type() == QEvent.Type.Leave and hasattr(self, "_hover_index") and self._hover_index.isValid():
             rect = self.visualRect(QModelIndex(self._hover_index))
             self._hover_index, self._hover_action = QPersistentModelIndex(), None
@@ -338,7 +478,8 @@ class LocalizationListView(QAbstractItemView):
             return
         index = self.model().index(row, 0)
         height = self.itemDelegate().sizeHint(self._option(index), index).height()
-        self._heights.update(row, height)
+        if self._heights.update(row, height) and self.change_overview is not None:
+            self.change_overview.invalidate_geometry()
         self._measured[row] = self._generation
 
     def _measure_bottom(self):
@@ -470,13 +611,15 @@ class LocalizationListView(QAbstractItemView):
         bar.setSingleStep(WHEEL_PIXELS_PER_LINE)
         inset = getattr(self, "_bottom_content_inset", 0) if self._heights else 0
         bar.setRange(0, max(0, self._heights.total + inset - self.viewport().height()))
+        overview = getattr(self, "change_overview", None)
+        if overview is not None:
+            overview.reposition()
 
     def wheelEvent(self, event):
         delta = event.pixelDelta().y()
         if delta and event.modifiers() == Qt.KeyboardModifier.NoModifier:
-            # QScrollBar's angle-based wheel path loses precise device pixels.
-            # Use the existing pixel scrollbar and its virtualization callback;
-            # no animation, extra refresh, or row-based rounding is needed.
+            # QScrollBar's angle-based path loses precise device pixels; use the pixel scrollbar
+            # callback.
             bar = self.verticalScrollBar()
             previous = bar.value()
             bar.setValue(previous - delta)
@@ -484,6 +627,16 @@ class LocalizationListView(QAbstractItemView):
             return
         # Preserve native angle accumulation, modifiers and scroll phases.
         super().wheelEvent(event)
+
+    def event(self, event):
+        overview = getattr(self, "change_overview", None)
+        if (event.type() == QEvent.Type.Wheel and overview is not None
+                and overview.geometry().contains(event.position().toPoint())):
+            # The transparent ruler is outside the viewport. QAbstractScrollArea
+            # otherwise leaves wheel events over this reserved margin unhandled.
+            self.wheelEvent(event)
+            return True
+        return super().event(event)
 
     def scrollContentsBy(self, dx, dy):
         if not hasattr(self, "_heights") or self._laying_out:
@@ -515,6 +668,8 @@ class LocalizationListView(QAbstractItemView):
         return self.layout_width() if column == 0 else -1
 
     def scrollTo(self, index, hint=QAbstractItemView.ScrollHint.EnsureVisible):
+        if self._activating_pointer_editor and hint == self.ScrollHint.EnsureVisible:
+            return
         if not self._valid(index):
             return
         # An explicit navigation target is about to become visible. Measuring it
@@ -543,6 +698,51 @@ class LocalizationListView(QAbstractItemView):
         self._ensure_window()
         self.viewport().update()
 
+    def reveal_card(self, index):
+        """Select a history target without editing or moving a visible card."""
+        if not self._valid(index):
+            return
+        anchor = self._anchor()
+        self._laying_out = True
+        try:
+            self._measure(index.row())
+            self.updateGeometries()
+            self._restore_anchor(anchor)
+        finally:
+            self._laying_out = False
+        activating = self._activating_pointer_editor
+        self._activating_pointer_editor = True
+        try:
+            selection = self.selectionModel()
+            flag = (QItemSelectionModel.SelectionFlag.NoUpdate if selection.isSelected(index)
+                    else QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            selection.setCurrentIndex(index, flag)
+        finally:
+            self._activating_pointer_editor = activating
+        page = max(1, self.viewport().height() - getattr(self, "_bottom_content_inset", 0))
+        rect = self.visualRect(index)
+        target_top = None
+        if rect.height() > page:
+            if not 0 <= rect.top() <= page // 2:
+                target_top = 0
+        elif rect.top() < 0 or rect.bottom() >= page:
+            # Nearby cards need only an edge reveal. Distant cards leave some
+            # context above them, while keeping the whole card in view.
+            margin = min(24, (page - rect.height()) // 2)
+            distance = max(0, -rect.bottom() - 1, rect.top() - page)
+            if distance <= page // 2:
+                target_top = margin if rect.top() < 0 else page - rect.height() - margin
+            else:
+                target_top = min(round(page * 0.28), page - rect.height())
+        if target_top is not None:
+            for _ in range(2):
+                # Materializing only the destination viewport can refine nearby
+                # estimates; correct its position once without scanning the gap.
+                rect = self.visualRect(index)
+                self.verticalScrollBar().setValue(self.verticalOffset() + rect.top() - target_top)
+                self._ensure_window()
+        self.viewport().update()
+
     def relayout_index(self, index, height=None):
         if not self._valid(index):
             return
@@ -552,7 +752,8 @@ class LocalizationListView(QAbstractItemView):
             anchor = self._anchor()
             self._laying_out = True
             try:
-                self._heights.update(row, height)
+                if self._heights.update(row, height) and self.change_overview is not None:
+                    self.change_overview.invalidate_geometry()
                 self._measured[row] = self._generation
                 self.updateGeometries()
                 self._restore_anchor(anchor)

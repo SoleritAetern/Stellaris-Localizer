@@ -11,10 +11,11 @@ def asset_path(*parts):
     return root.joinpath("assets", *parts)
 
 
-def themed_svg_icon(filename, size=18):
+def themed_svg_icon(filename, size=18, *, color_role=None):
     """Render an explicitly monochrome action asset, fitting its painted bounds.
 
     Source files and unrelated decorative/brand images are never modified.
+    An optional semantic role colors indicators without a separate palette.
     """
     from PySide6.QtCore import QSize, Qt
     from PySide6.QtGui import QBitmap, QImage, QPainter, QPixmap, QRegion
@@ -41,8 +42,8 @@ def themed_svg_icon(filename, size=18):
         pixels = size * ratio
         fitted = image.scaled(QSize(pixels, pixels), Qt.AspectRatioMode.KeepAspectRatio,
                               Qt.TransformationMode.SmoothTransformation)
-        for mode, role in ((QIcon.Mode.Normal, "icon.default"),
-                           (QIcon.Mode.Active, "icon.hover"),
+        for mode, role in ((QIcon.Mode.Normal, color_role or "icon.default"),
+                           (QIcon.Mode.Active, color_role or "icon.hover"),
                            (QIcon.Mode.Disabled, "icon.disabled")):
             pixmap = QPixmap(pixels, pixels)
             pixmap.fill(Qt.GlobalColor.transparent)

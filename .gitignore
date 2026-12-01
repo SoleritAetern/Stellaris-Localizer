@@ -62,7 +62,10 @@ Desktop.ini
 
 # Not included in the initial source publication
 /main.py
-/tools/
+/tools/*
+!/tools/release_signing.py
+!/tools/build_release.py
 /samples/
 /AUDIT_REPORT.md
-/Stellaris Localizer.spec
+/docs/releases.md
+/docs/update_installation.md

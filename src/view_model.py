@@ -1,4 +1,5 @@
-from src.paths import english_to_russian_path
+from src.paths import english_to_target_path
+from src.languages import DEFAULT_TARGET_LANGUAGE, get_target_language
 from src.text_diff import build_source_diff
 from src.localization_document import initial_comments
 from src.parser import canonical_entries
@@ -11,32 +12,41 @@ def build_localization_rows(
     new_index,
     ru_index,
     comparison_results,
+    *,
+    occurrence_results=None,
+    target_language=DEFAULT_TARGET_LANGUAGE,
 ):
+    target_language = get_target_language(target_language).id
     rows = []
+    if occurrence_results is not None:
+        from src.initial_import import location
+        comparison_results = occurrence_results
+        by_location = {location(result["new"]): result for result in occurrence_results if result["new"] is not None}
 
     comparison_by_key = {
         result["key"]: result
         for result in comparison_results
     }
 
-    # Сначала вся актуальная локализация
-    # строго в порядке NEW EN.
+    # Актуальные записи следуют порядку NEW EN.
     for position, new_entry in enumerate(
         canonical_entries(new_entries),
         start=1,
     ):
         key = new_entry["key"]
 
-        result = comparison_by_key[key]
+        result = by_location[location(new_entry)] if occurrence_results is not None else comparison_by_key[key]
 
         old_entry = result["old"]
         ru_entry = result["ru"]
 
-        target_ru_file = english_to_russian_path(
-            new_entry["relative_path"]
+        target_ru_file = english_to_target_path(
+            new_entry["relative_path"], target_language
         )
 
         rows.append({
+            **({"old_key": result["old_key"], "rename_score": result["rename_score"]}
+               if occurrence_results is not None else {}),
             **initial_comments(new_entry, ru_entry),
             "kind": new_entry.get("kind", "ENTRY"),
             "old_comment": initial_comments(old_entry, None)["new_comment"],
@@ -116,8 +126,6 @@ def build_localization_rows(
             rows[-1].update(ru_text=new_entry["text"], translation_status="OK",
                             source_diff=[{"type": "equal", "text": new_entry["text"]}])
 
-    # Потом отдельно сохраняем удалённые
-    # и лишние русские ключи.
     extra_results = []
 
     for result in comparison_results:
@@ -147,6 +155,10 @@ def build_localization_rows(
         ru_entry = result["ru"]
 
         rows.append({
+            **({"kind": (old_entry or ru_entry).get("kind", "ENTRY"),
+                "old_key": result["old_key"], "rename_score": result["rename_score"],
+                "old_comment": initial_comments(old_entry, None)["new_comment"]}
+               if occurrence_results is not None else {}),
             **initial_comments(None, ru_entry),
             "position": None,
             "section": "REMOVED",

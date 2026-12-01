@@ -2,6 +2,7 @@
 from PySide6.QtCore import QCoreApplication
 import html
 import json
+import logging
 from copy import deepcopy
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -55,7 +56,6 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
-    QToolTip,
     QPlainTextEdit,
     QMessageBox,
     QPushButton,
@@ -77,30 +77,36 @@ from PySide6.QtWidgets import (
 from .sidebar import WorkspaceSidebar
 from .global_search import RESULT_LIMIT, prepare_query, localization_matches, is_working_ru
 from .global_replace import GlobalReplacementEngine, GlobalReplaceCommand, ReplaceScope, TRANSLATION_FIELDS
-from .explorer import ExplorerFiles, ExplorerTree
-from .paths import english_to_russian_path
+from .explorer import ExplorerFiles, ExplorerTree, ROOT_COUNT_ROLE
+from .paths import english_to_target_path
+from .languages import DEFAULT_TARGET_LANGUAGE, get_target_language, get_language_labels
 from .local_find import LocalFind
 from .search_selection import SearchSelectionCapture, selected_search_text
-from .workspace_chrome import QuietTabBar, SplitButton, WorkspaceStatus
+from .workspace_chrome import ChangeMarkersButton, DisabledFilterTooltip, QuietTabBar, SplitButton, WorkspaceStatus
+from .app_settings import AppSettings
 from .shortcuts import SHORTCUTS
 from .token_inspector import TokenInspector
-from .row_diagnostics_ui import RowDiagnosticsCache, RowDiagnosticsPopover, warnings_for
+from .row_diagnostics_ui import IgnoreWarning, RowDiagnosticsCache, RowDiagnosticsPopover, warnings_for
 from .ui_messages import stored_message
 from .translation_baseline import can_accept, refresh_baseline
-from .row_status import row_status, row_status_tooltip
+from .row_status import row_status
 from .syntax_highlighting import syntax_ranges
 from .ui_state import EXPLORER_ROLE, capture_position, restore_position
 from .document_proxy import DocumentFilterProxy, is_entry
 from .height_index import layout_identity
+from .source_change_markers import COLOR_ROLES, source_marker_kind
+from .file_dirty import FileDirtyTracker, entry_file, saved_user_state
 from .localization_view import LocalizationListView, ROW_APPEARANCE_ROLE, BLANK_ROW_HEIGHT
 from .comment_popover import CommentPopover
+from .confirmation_dialogs import exec_confirmation
 from .text_selection import TokenSelectionMixin
 from .whitespace_markers import BoundaryWhitespaceMixin, draw_boundary_spaces
-from .text_context_menu import set_action_caption
+from .text_context_menu import set_action_caption, standard_text_menu
 from .translation_filters import has_latin_text
 from .editor_spellcheck import EditorSpellcheck
 from .adaptive_diff import is_large_change
-from .icons import paint_check
+from .icons import paint_check, paint_comment, paint_eye, paint_warning
+from .callout_tooltip import show_tooltip, hide_tooltip, show_item_tooltip
 
 
 from . import theme
@@ -134,7 +140,7 @@ def build_diff_html(segments):
     return "".join(parts)
 
 
-def build_row_html(row):
+def build_row_html(row, language_labels=get_language_labels()):
     key = html.escape(
         row["key"]
     )
@@ -155,10 +161,6 @@ def build_row_html(row):
             row["ru_text"]
         )
 
-    # -------------------------
-    # Имя файла
-    # -------------------------
-
     file_value = (
         row["new_file"]
         or row["old_file"]
@@ -167,8 +169,6 @@ def build_row_html(row):
     if file_value:
         file_text = str(file_value)
 
-        # Показываем только имя файла,
-        # без папок.
         file_text = (
             file_text
             .replace("\\", "/")
@@ -180,10 +180,6 @@ def build_row_html(row):
         )
     else:
         file_text = ""
-
-    # -------------------------
-    # HTML строки
-    # -------------------------
 
     return f"""
     <div style="
@@ -245,7 +241,7 @@ def build_row_html(row):
             margin-top:2px;
             margin-bottom:3px;
         ">
-            <b>EN:</b>
+            <b>{html.escape(language_labels[0])}:</b>
             {source_diff}
         </div>
 
@@ -253,7 +249,7 @@ def build_row_html(row):
             font-size:13px;
             margin:0px;
         ">
-            <b>RU:</b>
+            <b>{html.escape(language_labels[1])}:</b>
             {russian_text}
         </div>
 
@@ -298,7 +294,7 @@ class RussianTextEdit(BoundaryWhitespaceMixin, TokenSelectionMixin, QPlainTextEd
     editingCancelled = Signal()
     editingAccepted = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, target_language=DEFAULT_TARGET_LANGUAGE):
         super().__init__(parent)
         self.loaded = False
         self.search_selection_capture = SearchSelectionCapture(self)
@@ -307,13 +303,28 @@ class RussianTextEdit(BoundaryWhitespaceMixin, TokenSelectionMixin, QPlainTextEd
         self.setFrameShape(QPlainTextEdit.Shape.NoFrame)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # The outer list owns scrolling, even while Qt adjusts the editor size.
+        self.verticalScrollBar().rangeChanged.connect(self._pin_scroll_ranges)
+        self.horizontalScrollBar().rangeChanged.connect(self._pin_scroll_ranges)
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.document().setDocumentMargin(0)
-        self.spellcheck = EditorSpellcheck(self)
+        self.spellcheck = EditorSpellcheck(self) if target_language == "russian" else None
+
+    def _pin_scroll_ranges(self, *_):
+        for bar in (self.verticalScrollBar(), self.horizontalScrollBar()):
+            if bar.minimum() != 0 or bar.maximum() != 0:
+                bar.setRange(0, 0)
 
     def contextMenuEvent(self, event):
-        self.spellcheck.context_menu(event)
+        if self.spellcheck is not None:
+            self.spellcheck.context_menu(event)
+            return
+        menu = standard_text_menu(self)
+        try:
+            menu.exec(event.globalPos())
+        finally:
+            menu.deleteLater()
 
     def begin_pointer_drag(self):
         # The first press was delivered to the list before this editor existed.
@@ -356,8 +367,20 @@ class RussianTextEdit(BoundaryWhitespaceMixin, TokenSelectionMixin, QPlainTextEd
                 .replace("\u2029", "\\n"))
 
     def insertFromMimeData(self, source):
+        text = source.text()
+        # One nonblank clipboard line may include its record terminator. Do not
+        # trim content or change multiline/blank-line paste semantics here.
+        for ending in ("\r\n", "\n", "\r"):
+            if text.endswith(ending):
+                line = text[:-len(ending)]
+                if line and not line.isspace() and not any(c in line for c in "\r\n\u2028\u2029"):
+                    text = line
+                break
         # Paste/drop plain text only; physical newlines must not enter a yml value.
-        self.insertPlainText(self.localization_text(source.text()))
+        cursor = self.textCursor()
+        cursor.beginEditBlock()
+        self.insertPlainText(self.localization_text(text))
+        cursor.endEditBlock()
 
     def content_height(self, width):
         # QPlainTextDocumentLayout.documentSize().height() counts lines, not pixels.
@@ -416,6 +439,8 @@ class EditTranslationCommand(QUndoCommand):
 
         row = model.rows[row_number]
 
+        self.entry_id = row.get("entry_id")
+
         self.old_text = row["ru_text"]
         self.old_status = row["translation_status"]
         self.old_metadata = {
@@ -452,6 +477,7 @@ class AcceptTranslationCommand(QUndoCommand):
         super().__init__(QCoreApplication.translate("gui", "Подтвердить перевод"))
         self.model, self.row = model, row
         data = model.rows[row]
+        self.entry_id = data.get("entry_id")
         self.before = {name: data[name] for name in
                        ("accepted_source_text", "accepted_revision_id", "translation_state", "translation_origin")}
         self.before["accepted_source_comment"] = data.get("accepted_source_comment")
@@ -481,21 +507,19 @@ class AcceptTranslationCommand(QUndoCommand):
 
 class EditCommentCommand(QUndoCommand):
     def __init__(self, model, row, value):
-        super().__init__(QCoreApplication.translate("gui", "Изменение комментария RU"))
+        super().__init__(QCoreApplication.translate("gui", "Изменение комментария {0}").format(getattr(model, "language_labels", get_language_labels())[1]))
         self.model, self.row = model, row
         data = model.rows[row]
+        self.entry_id = data.get("entry_id")
         self.old = (data.get("ru_comment"), data.get("ru_comment_trailing", ""))
         self.new = (value, " # " + value if value is not None else "")
 
     def apply(self, values):
         data = self.model.rows[self.row]
-        same_geometry = (data.get("ru_comment") is None) == (values[0] is None)
         data["ru_comment"], data["ru_comment_trailing"] = values
         index = self.model.index(self.row, 0)
-        roles = [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.UserRole]
-        if same_geometry:
-            roles.append(ROW_APPEARANCE_ROLE)
-        self.model.dataChanged.emit(index, index, roles)
+        self.model.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.UserRole,
+                                                  ROW_APPEARANCE_ROLE])
 
     def redo(self):
         self.apply(self.new)
@@ -507,6 +531,8 @@ class EditCommentCommand(QUndoCommand):
 class LocalizationListModel(
     QAbstractListModel
 ):
+    # Presentation metadata; project loading can supply a different pair later.
+    language_labels = get_language_labels()
     translationBatchAboutToChange = Signal()
     translationBatchChanged = Signal()
 
@@ -514,9 +540,16 @@ class LocalizationListModel(
         self,
         rows,
         undo_stack,
+        *,
+        target_language=DEFAULT_TARGET_LANGUAGE,
+        parent=None,
     ):
-        super().__init__()
+        # Proxy getters can disown the Python wrapper; keep editor models
+        # attached to their window through real QObject ownership.
+        super().__init__(parent)
 
+        self.language_labels = get_language_labels(target_language)
+        self.target_language = target_language
         self.rows = rows
         self.undo_stack = undo_stack
         self.row_diagnostics = RowDiagnosticsCache(self)
@@ -530,12 +563,17 @@ class LocalizationListModel(
         row = self.rows[row_number]
         return row["new_file"] or row["old_file"], row["source_status"], row["translation_status"]
 
+    def needs_attention(self, row_number):
+        row = self.rows[row_number]
+        return (row.get("translation_status") not in ("OK", "NONE")
+                or bool(self.row_diagnostics.warnings(row_number)))
+
     def filter_has_latin_text(self, row_number):
         row = self.rows[row_number]
         return is_entry(row) and has_latin_text(row.get("ru_text") or "")
 
     def filter_search_text(self, row_number):
-        # Only the explicit text filter needs text. Keep its existing semantics.
+        # Only the explicit text filter reads text.
         row = self.rows[row_number]
         return " ".join([
             row["key"] or "", row["new_text"] or "", row["old_text"] or "",
@@ -601,14 +639,10 @@ class LocalizationListModel(
         row = self.rows[index.row()]
 
         if role == Qt.ItemDataRole.DisplayRole:
-            return build_row_html(row)
+            return build_row_html(row, self.language_labels)
 
         if role == Qt.ItemDataRole.UserRole:
             return row
-
-        if role == Qt.ItemDataRole.ToolTipRole and "accepted_source_text" in row:
-            return (QCoreApplication.translate("gui", "Перевод ещё не подтверждён.") if row.get("accepted_source_text") is None else
-                    QCoreApplication.translate("gui", "EN сравнивается с текстом, для которого был подтверждён перевод."))
 
         return None
 
@@ -767,8 +801,13 @@ class LocalizationListModel(
 class LocalizationFilterProxy(
     QSortFilterProxyModel
 ):
+    modeChanged = Signal(str)
+
     def __init__(self):
         super().__init__()
+        # RU edits and ignore decisions both notify UserRole. The latter are
+        # appearance-only for the delegate, but can change filter membership.
+        self.setFilterRole(Qt.ItemDataRole.UserRole)
 
         self.mode = "ALL"
         self.search_text = ""
@@ -786,6 +825,7 @@ class LocalizationFilterProxy(
         # leak from the previous project/model into the replacement.
         self._english_snapshot = self._english_entries(model) if self.mode == "ENGLISH_TEXT" else frozenset()
         super().setSourceModel(model)
+        self.set_mode(self.mode)
         if model is not None and hasattr(model, "translationBatchAboutToChange"):
             self._batch_connections = [
                 model.translationBatchAboutToChange.connect(self._begin_translation_batch),
@@ -821,12 +861,20 @@ class LocalizationFilterProxy(
         self._english_snapshot = self._english_entries(self.sourceModel()) if mode == "ENGLISH_TEXT" else frozenset()
         self.mode = mode
         self.setDynamicSortFilter(mode != "ENGLISH_TEXT")
+        self.modeChanged.emit(mode)
 
     def layout_metadata(self, row_number):
         source = self.mapToSource(self.index(row_number, 0))
         return self.sourceModel().layout_metadata(source.row())
 
+    def normalized_mode(self, mode):
+        if (mode == "ENGLISH_TEXT"
+                and getattr(self.sourceModel(), "target_language", DEFAULT_TARGET_LANGUAGE) != "russian"):
+            return "ALL"
+        return mode
+
     def set_mode(self, mode):
+        mode = self.normalized_mode(mode)
         if self.mode == mode:
             return
         self.beginFilterChange()
@@ -850,6 +898,7 @@ class LocalizationFilterProxy(
 
     def set_filters(self, mode, file_paths):
         """Restore file and status together with a single filtering pass."""
+        mode = self.normalized_mode(mode)
         if self.mode == mode and self.selected_files == file_paths:
             return
         self.beginFilterChange()
@@ -868,12 +917,10 @@ class LocalizationFilterProxy(
         source_model = self.sourceModel()
         row_file, source_status, translation_status = source_model.filter_metadata(source_row)
 
-        # Фильтр по файлу
         if self.selected_files is not None:
             if str(row_file) not in self.selected_files:
                 return False
 
-        # Поиск
         if self.search_text:
             searchable = source_model.filter_search_text(source_row)
 
@@ -887,10 +934,7 @@ class LocalizationFilterProxy(
             return True
 
         if self.mode == "ATTENTION":
-            return translation_status not in (
-                "OK",
-                "NONE",
-            )
+            return source_model.needs_attention(source_row)
 
         if self.mode == "ENGLISH_TEXT":
             return source_model.translation_identity(source_model.rows[source_row]) in self._english_snapshot
@@ -922,6 +966,8 @@ class LocalizationFilterProxy(
 class LocalizationDelegate(
     QStyledItemDelegate
 ):
+    draftChanged = Signal(object, object, object)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         # Formats resolve semantic colors on creation. The startup palette is
@@ -930,6 +976,7 @@ class LocalizationDelegate(
         self.editor = None
         self.edit_index = QPersistentModelIndex()
         self._edit_size = None
+        self._reveal_cursor = False
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.timeout.connect(self.refresh_editor)
@@ -958,10 +1005,21 @@ class LocalizationDelegate(
     def is_editing(self, index):
         return self.editor is not None and self.edit_index == index
 
+    @staticmethod
+    def language_labels(index):
+        model = index.model()
+        while isinstance(model, QAbstractProxyModel):
+            model = model.sourceModel()
+        return getattr(model, "language_labels", get_language_labels())
+
     def createEditor(self, parent, option, index):
         if not is_entry(index.data(Qt.ItemDataRole.UserRole)):
             return None
-        editor = RussianTextEdit(parent)
+        source_index = index
+        while isinstance(source_index.model(), QAbstractProxyModel):
+            source_index = source_index.model().mapToSource(source_index)
+        editor = RussianTextEdit(
+            parent, target_language=getattr(source_index.model(), "target_language", DEFAULT_TARGET_LANGUAGE))
         editor.viewport().setMouseTracking(True)
         editor.setFont(self.body_font(option))
         palette = QPalette(option.palette)
@@ -971,9 +1029,6 @@ class LocalizationDelegate(
         editor.set_row_palette(palette)
         editor.highlighter = RussianHighlighter(editor.document(), self.syntax_ranges)
         self.parent().occurrences.attach(editor)
-        source_index = index
-        while isinstance(source_index.model(), QAbstractProxyModel):
-            source_index = source_index.model().mapToSource(source_index)
         editor.source_index = QPersistentModelIndex(source_index)
         self.editor = editor
         self.edit_index = QPersistentModelIndex(index)
@@ -985,16 +1040,25 @@ class LocalizationDelegate(
         editor.editingCancelled.connect(lambda: self.cancel_editor(editor))
         editor.textChanged.connect(self.schedule_editor_refresh)
         editor.cursorPositionChanged.connect(self.schedule_editor_refresh)
+        editor.textChanged.connect(lambda: self.notify_draft(editor))
         return editor
+
+    def notify_draft(self, editor):
+        values = ({"ru_text": editor.localization_text(editor.toPlainText())}
+                  if editor.loaded and not editor.closing else None)
+        self.draftChanged.emit(editor, editor.source_index, values)
 
     def setEditorData(self, editor, index):
         # dataChanged from either panel must not overwrite a live draft.
         if editor.loaded:
             return
         row = index.data(Qt.ItemDataRole.UserRole)
+        self._reveal_cursor = False
         editor.setPlainText(editor.localization_text(row["ru_text"] or ""))
         editor.loaded = True
-        editor.selectAll()
+        self.notify_draft(editor)
+        if not self.parent()._activating_pointer_editor:
+            editor.selectAll()
         self.schedule_editor_refresh()
 
     def setModelData(self, editor, model, index):
@@ -1006,6 +1070,9 @@ class LocalizationDelegate(
 
     def eventFilter(self, editor, event):
         if isinstance(editor, RussianTextEdit):
+            if event.type() == QEvent.Type.FocusOut and not editor.closing:
+                if self.parent().preserve_copy_focus(editor, event):
+                    return True
             if event.type() == QEvent.Type.KeyPress and event.key() in (
                 Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape,
             ):
@@ -1036,7 +1103,8 @@ class LocalizationDelegate(
         if editor is not self.editor or editor.closing:
             return
         editor.closing = True
-        editor.spellcheck.stop()
+        if editor.spellcheck is not None:
+            editor.spellcheck.stop()
         self.commitData.emit(editor)
         self.closeEditor.emit(editor, QStyledItemDelegate.EndEditHint.NoHint)
 
@@ -1044,15 +1112,18 @@ class LocalizationDelegate(
         if editor is not self.editor or editor.closing:
             return
         editor.closing = True
-        editor.spellcheck.stop()
+        if editor.spellcheck is not None:
+            editor.spellcheck.stop()
         self.closeEditor.emit(editor, QStyledItemDelegate.EndEditHint.RevertModelCache)
 
     def destroyEditor(self, editor, index):
-        editor.spellcheck.stop()
+        if editor.spellcheck is not None:
+            editor.spellcheck.stop()
         if editor is self.editor:
             self._refresh_timer.stop()
             previous_index = QModelIndex(self.edit_index)
             self.editor = None
+            self.draftChanged.emit(editor, None, None)
             self.edit_index = QPersistentModelIndex()
             self._edit_size = None
             if previous_index.isValid():
@@ -1061,12 +1132,18 @@ class LocalizationDelegate(
         super().destroyEditor(editor, index)
 
     def schedule_editor_refresh(self):
+        # Loading/positioning a pointer-opened editor must not reveal a temporary
+        # cursor. Remember the request here, before the deferred timer runs.
+        if not self.parent()._activating_pointer_editor:
+            self._reveal_cursor = True
         self._refresh_timer.start(0)
 
     def refresh_editor(self):
         editor = self.editor
         if editor is None or editor.closing or not self.edit_index.isValid():
             return
+        reveal_cursor = self._reveal_cursor
+        self._reveal_cursor = False
         view = self.parent()
         index = QModelIndex(self.edit_index)
         option = QStyleOptionViewItem()
@@ -1084,9 +1161,9 @@ class LocalizationDelegate(
         editor.horizontalScrollBar().setValue(0)
         cursor = editor.cursorRect().translated(editor.pos())
         scroll = view.verticalScrollBar()
-        if cursor.top() < 0:
+        if reveal_cursor and cursor.top() < 0:
             scroll.setValue(scroll.value() + cursor.top())
-        elif cursor.bottom() >= view.viewport().height():
+        elif reveal_cursor and cursor.bottom() >= view.viewport().height():
             scroll.setValue(scroll.value() + cursor.bottom() - view.viewport().height() + 1)
         view.viewport().update()
 
@@ -1221,8 +1298,7 @@ class LocalizationDelegate(
     ):
         if clean:
             text = row.get("new_text") or ""
-            return self.create_text_layout(text, font, width, self.syntax_ranges(text))
-        # Сначала собираем ПОЛНЫЙ EN-текст.
+            return self.create_text_layout(text, font, width, self.syntax_ranges(text), plain_text_metrics=True)
         source_text = "".join(
             segment["text"]
             for segment in row["source_diff"]
@@ -1232,10 +1308,6 @@ class LocalizationDelegate(
 
         ranges = []
 
-        # -------------------------
-        # Синтаксис Stellaris
-        # -------------------------
-
         ranges.extend(
             self.syntax_ranges(
                 source_text,
@@ -1243,13 +1315,7 @@ class LocalizationDelegate(
             )
         )
 
-        # -------------------------
-        # OLD -> NEW diff
-        #
-        # Добавляем ПОСЛЕ синтаксиса,
-        # чтобы красный/зелёный diff
-        # имел приоритет.
-        # -------------------------
+        # Diff-форматы применяются после синтаксиса, чтобы сохранить приоритет цветов.
 
         position = 0
 
@@ -1316,6 +1382,7 @@ class LocalizationDelegate(
             font,
             width,
             ranges,
+            plain_text_metrics=all(part["type"] == "equal" for part in row["source_diff"]),
         )
 
     def create_russian_layout(self, row, font, width, normal_color):
@@ -1327,7 +1394,7 @@ class LocalizationDelegate(
             missing.length = len(text)
             missing.format.setForeground(theme.color("editor.missing_translation"))
             ranges.append(missing)
-        return self.create_text_layout(text, font, width, ranges)
+        return self.create_text_layout(text, font, width, ranges, plain_text_metrics=True)
 
     def row_layout(self, option, index):
         row = index.data(Qt.ItemDataRole.UserRole)
@@ -1338,11 +1405,12 @@ class LocalizationDelegate(
         color = (option.palette.highlightedText() if selected else option.palette.text()).color()
         active = self.is_editing(index)
         identity = self.layout_identity(row)
+        labels = self.language_labels(index)
         signature = (
             width, font.toString(), meta_font.toString(), row["key"], row.get("new_text"),
             row["ru_text"], tuple((part["type"], part["text"]) for part in row["source_diff"]),
-            row.get("new_comment") is not None, row.get("ru_comment") is not None,
             row.get("kind", "ENTRY"),
+            labels,
         )
         if not active:
             cached = self.cached_layout(identity, signature)
@@ -1361,31 +1429,38 @@ class LocalizationDelegate(
         key_width = min(max(0, left_width - action_width), QFontMetrics(key_font).horizontalAdvance(key_text) + 4)
         key_rect = QRect(header.x(), header.y(), key_width, header.height())
         actions = {"copy_key": QRect(key_rect.x() + key_width, header.y(), action_width, header.height())}
-        for i, action in enumerate(("copy_en", "comment", "diagnostics", "confirm")):
+        for i, action in enumerate(("comment", "diagnostics", "confirm"), start=1):
             actions[action] = QRect(header.x() + metadata_width + i * action_width, header.y(), action_width, header.height())
         center_width = max(0, (metadata_width - left_width) // 2)
         file_rect = QRect(header.x() + left_width, header.y(), center_width, header.height())
         status_rect = QRect(file_rect.x() + center_width, header.y(),
                             max(0, metadata_width - left_width - center_width), header.height())
-        if large_change:
-            actions["diff"] = QRect(status_rect.right() - action_width + 1, header.y(), action_width, header.height())
-            status_rect.setRight(actions["diff"].left() - 1)
+        if any(part["type"] != "equal" and part["text"] for part in row["source_diff"]):
+            diff_width = min(status_rect.width(), action_width)
+            actions["diff"] = QRect(status_rect.right() - diff_width + 1, header.y(), diff_width, header.height())
+            status_rect.setRight(actions["diff"].left() - 5)
         label_font = QFont(font)
         label_font.setBold(True)
-        label_width = ceil(max(QFontMetricsF(label_font).horizontalAdvance(label) for label in ("EN: ", "RU: ")))
-        source_width = max(1, width - label_width - (20 if row.get("new_comment") is not None else 0))
+        label_width = ceil(max(QFontMetricsF(label_font).horizontalAdvance(label + ": ") for label in labels))
+        badge_font = QFont(font if row.get("kind") == "DISABLED_ENTRY" else meta_font)
+        badge_font.setBold(row.get("kind") == "DISABLED_ENTRY")
+        badge_metrics = QFontMetricsF(badge_font)
+        source_width = max(1, width - label_width)
         source_layout, source_height = self.create_source_layout(row, font, source_width, color, clean=large_change)
         source = QRect(6 + label_width, header.bottom() + 3, source_width,
                        ceil(max(source_height, QFontMetricsF(font).height())))
-        en_label = QRect(6, source.y(), label_width, ceil(QFontMetricsF(label_font).height()))
-        ru_width = max(1, width - label_width - (20 if row.get("ru_comment") is not None else 0))
-        # Reserve one pixel for the editor's caret in both display and edit modes.
-        russian_layout, ru_height = self.create_russian_layout(row, font, max(1, ru_width - 1), color)
+        en_label = QRect(6, source.y(), ceil(badge_metrics.horizontalAdvance(labels[0])) + 4,
+                         ceil(badge_metrics.height()))
+        ru_width = max(1, width - label_width)
+        # QPlainTextEdit wraps at its viewport width with our zero margins.
+        russian_layout, ru_height = self.create_russian_layout(row, font, ru_width, color)
         ru_height = ceil(max(ru_height, QFontMetricsF(font).height())) + 2
         if active:
             ru_height = self.editor.content_height(ru_width)
         ru_y = source.bottom() + 7
-        ru_label = QRect(6, ru_y, label_width, ceil(QFontMetricsF(label_font).height()))
+        ru_label = QRect(6, ru_y, ceil(badge_metrics.horizontalAdvance(labels[1])) + 4,
+                         ceil(badge_metrics.height()))
+        actions.update(copy_source=en_label, copy_translation=ru_label)
         russian = QRect(6 + label_width, ru_y, ru_width, ru_height)
         result = RowLayout(
             header, source, ru_label, russian, russian.bottom() + 7,
@@ -1402,6 +1477,8 @@ class LocalizationDelegate(
         font,
         width,
         formats=None,
+        *,
+        plain_text_metrics=False,
     ):
         layout = QTextLayout(
             text,
@@ -1435,6 +1512,8 @@ class LocalizationDelegate(
             if not line.isValid():
                 break
 
+            if plain_text_metrics:
+                line.setLeadingIncluded(True)
             line.setLineWidth(
                 width
             )
@@ -1447,12 +1526,16 @@ class LocalizationDelegate(
             )
 
             y += line.height()
+            if plain_text_metrics and line.leading() < 0:
+                y += ceil(line.leading())
 
         layout.endLayout()
 
         return (
             layout,
-            y,
+            # QPlainTextDocumentLayout uses the line bounds for block height;
+            # negative leading changes the step, not the final line's bottom.
+            layout.boundingRect().height() if plain_text_metrics else y,
         )
 
 
@@ -1472,55 +1555,39 @@ class LocalizationDelegate(
         self.remember_layout(identity, signature, result)
         return result
 
-    def comment_rects(self, option, index):
-        row = index.data(Qt.ItemDataRole.UserRole)
-        if not is_entry(row):
-            return []
-        layout = self.row_layout(option, index)
-        return [(QRect(layout.header.right() - 15, rect.y(), 16, 16).translated(option.rect.topLeft()), text, label)
-                for rect, text, label in ((layout.source, row.get("new_comment"), "EN"),
-                                          (layout.russian, row.get("ru_comment"), "RU")) if text is not None]
-
     def helpEvent(self, event, view, option, index):
         row = index.data(Qt.ItemDataRole.UserRole)
         if is_entry(row):
             layout = self.row_layout(option, index)
             point = event.pos() - option.rect.topLeft()
-            tips = {"copy_key": QCoreApplication.translate("gui", "Копировать ключ"), "copy_en": QCoreApplication.translate("gui", "Копировать EN"),
-                    "diff": QCoreApplication.translate("gui", "Английский текст значительно изменён. Нажмите Δ для подробного сравнения предыдущего и текущего EN."),
-                    "comment": QCoreApplication.translate("gui", "Комментарий RU") + (QCoreApplication.translate("gui", " — комментарий EN изменён после подтверждения") if row.get("source_comment_changed") else ""),
+            tips = {"copy_key": QCoreApplication.translate("gui", "Копировать ключ"),
+                    "copy_source": QCoreApplication.translate("gui", "Копировать исходный текст"),
+                    "copy_translation": QCoreApplication.translate("gui", "Копировать перевод"),
+                    "diff": (QCoreApplication.translate("gui", "Скрыть изменения EN") if view.is_detailed_diff_open(index)
+                             else QCoreApplication.translate("gui", "Показать изменения EN")),
+                    "comment": QCoreApplication.translate("gui", "Добавить комментарий"),
                     "confirm": QCoreApplication.translate("gui", "Подтвердить перевод") if can_accept(row) else QCoreApplication.translate("gui", "Подтверждение недоступно для этой записи")}
             for name, rect in layout.actions.items():
                 if rect.contains(point):
                     if name == "diagnostics":
                         warnings = warnings_for(index)
                         if warnings:
-                            QToolTip.showText(event.globalPos(), "\n".join(stored_message(item.message) for item in warnings[:4]), view)
+                            show_tooltip(view.viewport(), "\n".join(stored_message(item.message) for item in warnings[:4]),
+                                         rect.translated(option.rect.topLeft()))
                             return True
                         continue
                     if name == "comment":
-                        return True  # The delayed popover owns comment previews.
-                    QToolTip.showText(event.globalPos(), tips[name], view)
+                        if row.get("new_comment") is None and row.get("ru_comment") is None:
+                            show_tooltip(view.viewport(), tips[name], rect.translated(option.rect.topLeft()))
+                        else:
+                            hide_tooltip()  # The delayed popover owns comment previews.
+                        return True
+                    show_tooltip(view.viewport(), tips[name], rect.translated(option.rect.topLeft()))
                     return True
-            if layout.key.contains(point):
-                QToolTip.showText(event.globalPos(), "<p>" + html.escape(row["key"]) + "</p>", view)
+            if layout.key.contains(point) or layout.status.contains(point) or layout.file.contains(point):
+                hide_tooltip(view.viewport())
                 return True
-            if layout.status.contains(point):
-                text = html.escape(row_status_tooltip(row)).replace("\n", "<br>")
-                QToolTip.showText(event.globalPos(), "<p>" + text + "</p>", view)
-                return True
-            if layout.file.contains(point):
-                file = row.get("new_file") or row.get("old_file")
-                line = row.get("new_line") if row.get("new_file") is not None else row.get("old_line")
-                text = Path(file).as_posix() if file is not None else ""
-                if line is not None:
-                    text += f" : {line}"
-                QToolTip.showText(event.globalPos(), "<p>" + html.escape(text) + "</p>", view)
-                return True
-        for rect, text, label in self.comment_rects(option, index):
-            if rect.contains(event.pos()):
-                return True
-        return super().helpEvent(event, view, option, index)
+        return show_item_tooltip(view, index, option.rect)
 
     def action_at(self, option, index, point):
         if not is_entry(index.data(Qt.ItemDataRole.UserRole)):
@@ -1531,9 +1598,6 @@ class LocalizationDelegate(
                 continue
             if rect.translated(option.rect.topLeft()).contains(point):
                 return name
-        for rect, _, label in self.comment_rects(option, index):
-            if rect.contains(point):
-                return "inline_comment_" + label
         return None
 
     def text_area_at(self, option, index, point):
@@ -1544,15 +1608,9 @@ class LocalizationDelegate(
         if layout.source.contains(point):
             return "EN"
         if layout.russian.contains(point):
-            local = QPointF(point - layout.russian.topLeft())
-            # Blank space to the right/below the rendered text belongs to row
-            # selection, not single-click editing. Reuse the measured layout.
-            for number in range(layout.russian_layout.lineCount()):
-                line = layout.russian_layout.lineAt(number)
-                if line.naturalTextRect().adjusted(-2, 0, 2, 0).contains(local):
-                    return "RU"
-            if not layout.russian_layout.text() and local.x() <= 8:
-                return "RU"  # Small caret target for an intentionally empty RU.
+            # Match the existing editor rectangle, including trailing blank
+            # space. The editor's native cursorForPosition handles line ends.
+            return "RU"
         return None
 
     def paint(self, painter, option, index):
@@ -1585,14 +1643,17 @@ class LocalizationDelegate(
                     "search.current_row.selected.bg" if selected else "search.current_row.bg"))
             painter.translate(option.rect.topLeft())
             disabled = row.get("kind") == "DISABLED_ENTRY"
-            if disabled:
-                painter.fillRect(QRect(0, 3, 2, max(0, option.rect.height() - 6)), theme.color("status.disabled_entry"))
+            marker = source_marker_kind(row)
+            if marker:
+                painter.fillRect(QRect(0, 3, 3, max(0, option.rect.height() - 6)), theme.color(COLOR_ROLES[marker]))
             header = layout.header
             file_name = str(row["new_file"] or row["old_file"] or "").replace("\\", "/").rsplit("/", 1)[-1]
             line = row.get("new_line") if row.get("new_file") is not None else row.get("old_line")
             if line is not None:
                 file_name += f" : {line}"
             status, status_role = row_status(row)
+            if not disabled and row.get("source_status") in ("CHANGED", "MOVED_CHANGED", "RENAMED_CHANGED"):
+                status_role = "status.warning_text"
             meta_font = self.meta_font(option)
             key_font = self.meta_font(option)
             key_font.setWeight(QFont.Weight.DemiBold)
@@ -1604,7 +1665,7 @@ class LocalizationDelegate(
                 (layout.status, status,
                  meta_font, Qt.TextElideMode.ElideLeft, Qt.AlignmentFlag.AlignRight),
             ):
-                painter.setPen(color if rect == layout.key else meta_color)
+                painter.setPen(theme.color("row.key") if rect == layout.key else meta_color)
                 if rect == layout.file and not disabled:
                     painter.setPen(theme.color("row.file"))
                 if rect == layout.status:
@@ -1624,10 +1685,15 @@ class LocalizationDelegate(
             draw_boundary_spaces(painter, layout.source_layout, QPointF(layout.source.topLeft()))
             label_font = self.body_font(option) if disabled else QFont(meta_font)
             label_font.setBold(disabled)
-            painter.setPen(color if disabled else theme.color("row.label"))
             painter.setFont(label_font)
-            painter.drawText(layout.en_label, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, "EN:")
-            painter.drawText(layout.ru_label, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, "RU:")
+            hovered = getattr(self.parent(), "hover_action", lambda index: None)(index)
+            for rect, label, action in zip((layout.en_label, layout.ru_label), self.language_labels(index),
+                                           ("copy_source", "copy_translation")):
+                if hovered == action:
+                    painter.fillRect(rect, theme.color("action.row_hover"))
+                painter.setPen(theme.color("icon.hover") if hovered == action else
+                               color if disabled else theme.color("row.label"))
+                painter.drawText(rect.adjusted(2, 0, -2, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, label)
             painter.setPen(color)
             if not self.is_editing(index):
                 layout.russian_layout.draw(painter, QPointF(layout.russian.topLeft()),
@@ -1635,14 +1701,10 @@ class LocalizationDelegate(
                                             if row["ru_text"] is not None else [])
                                            + (find.selections(row, "ru_text", layout) if find else []))
                 draw_boundary_spaces(painter, layout.russian_layout, QPointF(layout.russian.topLeft()))
-            painter.setPen(meta_color)
-            for rect, _, _ in self.comment_rects(option, index):
-                rect = rect.translated(-option.rect.topLeft()).adjusted(2, 2, -2, -3)
-                painter.drawRoundedRect(rect, 2, 2)
-                painter.drawLine(rect.left() + 3, rect.center().y(), rect.right() - 3, rect.center().y())
-            hovered = getattr(self.parent(), "hover_action", lambda index: None)(index)
             painter.setFont(meta_font)
             for name, rect in layout.actions.items():
+                if name in ("copy_source", "copy_translation"):
+                    continue
                 if name == "diagnostics" and not warnings_for(index, calculate=False):
                     continue
                 enabled = name != "confirm" or can_accept(row)
@@ -1658,22 +1720,17 @@ class LocalizationDelegate(
                     painter.drawRoundedRect(QRect(icon.x() - 5, icon.y() - 5, 8, 9), 1, 1)
                     painter.drawLine(icon.x() - 2, icon.y() - 7, icon.x() + 5, icon.y() - 7)
                     painter.drawLine(icon.x() + 5, icon.y() - 7, icon.x() + 5, icon.y() + 2)
-                elif name == "copy_en":
-                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "EN")
                 elif name == "diff":
-                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Δ")
+                    paint_eye(painter, rect, painter.pen().color(), not layout.large_change)
                 elif name == "comment":
-                    painter.drawRoundedRect(QRect(icon.x() - 6, icon.y() - 5, 12, 9), 2, 2)
-                    painter.drawLine(icon.x() - 3, icon.y() + 4, icon.x() - 3, icon.y() + 7)
+                    has_comment = row.get("new_comment") is not None or row.get("ru_comment") is not None
+                    role = "icon.hover" if hovered == name else "icon.default" if has_comment else "row.action"
+                    painter.setPen(theme.color(role))
+                    paint_comment(painter, rect, painter.pen().color(), has_comment)
                     if row.get("source_comment_changed"):
                         painter.drawText(rect.adjusted(12, -3, 3, -6), Qt.AlignmentFlag.AlignRight, "*")
                 elif name == "diagnostics":
-                    painter.setPen(theme.color("status.warning_icon"))
-                    painter.drawLine(icon.x(), icon.y() - 6, icon.x() - 6, icon.y() + 5)
-                    painter.drawLine(icon.x() - 6, icon.y() + 5, icon.x() + 6, icon.y() + 5)
-                    painter.drawLine(icon.x() + 6, icon.y() + 5, icon.x(), icon.y() - 6)
-                    painter.drawLine(icon.x(), icon.y() - 2, icon.x(), icon.y() + 1)
-                    painter.drawPoint(icon.x(), icon.y() + 3)
+                    paint_warning(painter, rect, theme.color("status.warning_icon"))
                 else:
                     paint_check(painter, rect, painter.pen().color())
             painter.setPen(option.palette.mid().color() if disabled else theme.color("row.separator"))
@@ -1710,9 +1767,13 @@ class MainWindow(QMainWindow):
         deploy_callback=None,
         vanilla_loader=None,
         source_prefix="",
+        has_source_history=False,
+        saved_entry_states=None,
+        target_language=DEFAULT_TARGET_LANGUAGE,
     ):
         super().__init__()
 
+        self.target_language = get_target_language(target_language).id
         self.rows = rows
         self.documents = documents or []
         self.source_revisions = source_revisions or []
@@ -1728,10 +1789,6 @@ class MainWindow(QMainWindow):
         self.glossary = None
         self.recovery = None
         self.entry_rows = {row["entry_id"]: i for i, row in enumerate(rows) if row.get("entry_id")}
-
-        # -------------------------
-        # Индексы глобального поиска
-        # -------------------------
 
         self.mod_search_index = []
         self.vanilla_search_index = []
@@ -1751,6 +1808,7 @@ class MainWindow(QMainWindow):
         self.undo_stack = QUndoStack(
             self
         )
+        self._history_navigation_serial = 0
 
         self.setWindowTitle(
             self.project_title
@@ -1761,15 +1819,14 @@ class MainWindow(QMainWindow):
             900,
         )
 
-        # -------------------------
-        # Модель локализации
-        # -------------------------
-
         self.model = LocalizationListModel(
             rows,
             self.undo_stack,
+            target_language=self.target_language,
+            parent=self,
         )
         self.model.source_revisions = self.source_revisions
+        self.file_dirty = FileDirtyTracker(self.model, saved_entry_states, self)
 
         self.proxy_model = (
             LocalizationFilterProxy()
@@ -1780,14 +1837,6 @@ class MainWindow(QMainWindow):
         )
         if documents:
             self.proxy_model = DocumentFilterProxy(self.proxy_model, documents, self)
-
-        # -------------------------
-        # Поиск
-        # -------------------------
-
-        # -------------------------
-        # Фильтры
-        # -------------------------
 
         self.button_group = QButtonGroup(
             self
@@ -1806,7 +1855,7 @@ class MainWindow(QMainWindow):
                 QCoreApplication.translate("gui", "Требуют внимания"),
                 "ATTENTION",
             ),
-            (QCoreApplication.translate("gui", "Недоперевод"), "ENGLISH_TEXT"),
+            (QCoreApplication.translate("gui", "Латиница в переводе"), "ENGLISH_TEXT"),
         ]
 
         for button_text, mode in filters:
@@ -1817,6 +1866,13 @@ class MainWindow(QMainWindow):
             button.setCheckable(True)
             button.setProperty("filter_mode", mode)
             button.setProperty("role", "filter")
+
+            if mode == "ENGLISH_TEXT" and self.target_language != "russian":
+                button.setEnabled(False)
+                button.setCursor(Qt.CursorShape.ArrowCursor)
+                button.setToolTip(QCoreApplication.translate(
+                    "gui", "Доступно только для русского перевода."))
+                button._disabled_filter_tooltip = DisabledFilterTooltip(button)
 
             if mode == "ALL":
                 button.setChecked(True)
@@ -1853,10 +1909,6 @@ class MainWindow(QMainWindow):
         self.addAction(
             self.save_action
         )
-
-        # -------------------------
-        # Clipboard actions
-        # -------------------------
 
         self.copy_action = QAction(
             self
@@ -1930,10 +1982,6 @@ class MainWindow(QMainWindow):
         )
 
 
-        # -------------------------
-        # Undo / Redo
-        # -------------------------
-
         self.undo_action = QAction(
             QCoreApplication.translate("gui", "Отменить"),
             self,
@@ -1993,10 +2041,6 @@ class MainWindow(QMainWindow):
         )
 
 
-        # -------------------------
-        # Основной список
-        # -------------------------
-
         self.list_view = LocalizationListView()
 
         self.list_view.setEditTriggers(
@@ -2026,11 +2070,8 @@ class MainWindow(QMainWindow):
         self.list_view.setVerticalScrollMode(
             QListView.ScrollMode.ScrollPerPixel
         )
-
-        # -------------------------
-        # Правая часть:
-        # основная рабочая панель
-        # -------------------------
+        self._view_settings = AppSettings()
+        self.list_view.configure_change_overview(has_source_history, self._view_settings.show_change_markers)
 
         right_layout = QVBoxLayout()
 
@@ -2041,11 +2082,7 @@ class MainWindow(QMainWindow):
             SURFACE_PADDING,
         )
 
-        # -------------------------
-        # Основные вкладки
-        # -------------------------
-
-        self.tab_bar = QuietTabBar()
+        self.tab_bar = QuietTabBar(file_dirty=self.file_dirty)
         self.tab_bar.setObjectName("workspaceTabs")
         self.tab_bar.setFixedHeight(29)
 
@@ -2080,13 +2117,15 @@ class MainWindow(QMainWindow):
         self.reopen_tab_action.triggered.connect(self.reopen_closed_workspace_tab)
         self.addAction(self.reopen_tab_action)
 
-        # Кнопка открытия справа
-
         self.open_right_button = SplitButton()
 
         self.open_right_button.clicked.connect(
             self.toggle_secondary_panel
         )
+        self.change_markers_button = ChangeMarkersButton()
+        self.change_markers_button.setChecked(self._view_settings.show_change_markers)
+        self.change_markers_button.setEnabled(has_source_history)
+        self.change_markers_button.toggled.connect(self.toggle_change_markers)
 
         primary_tab_layout = QHBoxLayout()
 
@@ -2102,9 +2141,12 @@ class MainWindow(QMainWindow):
             1,
         )
 
+        primary_tab_layout.addWidget(self.change_markers_button)
         primary_tab_layout.addWidget(
             self.open_right_button
         )
+        for control in (self.tab_bar, self.change_markers_button, self.open_right_button):
+            control.setProperty("tooltipPlacement", "bottom")
 
         right_layout.addLayout(
             primary_tab_layout
@@ -2129,19 +2171,14 @@ class MainWindow(QMainWindow):
             right_layout
         )
 
-        # -------------------------
-        # Вторая панель
-        # -------------------------
-
-        # Only the panel shell/tabs exist at startup. Heavy models and the view
-        # are connected on first use, including restoration of a visible panel.
+        # Secondary models and views are created on first use, including UI restoration.
         self.secondary_proxy_model = None
         self.secondary_list_view = None
         self.secondary_delegate = None
         self.vanilla_model = None
         self.vanilla_proxy_model = None
 
-        self.secondary_tab_bar = QuietTabBar()
+        self.secondary_tab_bar = QuietTabBar(file_dirty=self.file_dirty)
 
         self.secondary_tab_bar.setMovable(
             True
@@ -2205,6 +2242,8 @@ class MainWindow(QMainWindow):
         secondary_tabs_layout.addWidget(
             self.pin_preview_button
         )
+        for control in (self.secondary_tab_bar, self.pin_preview_button):
+            control.setProperty("tooltipPlacement", "top")
 
         secondary_layout.addLayout(
             secondary_tabs_layout
@@ -2223,10 +2262,6 @@ class MainWindow(QMainWindow):
 
         self.secondary_widget.hide()
         self.open_right_button.watch(self.secondary_widget)
-
-        # -------------------------
-        # Разделитель двух панелей
-        # -------------------------
 
         self.workspace_splitter = QSplitter(
             Qt.Orientation.Vertical
@@ -2255,10 +2290,6 @@ class MainWindow(QMainWindow):
             1,
         )
 
-        # -------------------------
-        # Левая панель файлов
-        # -------------------------
-
         self.file_tree = ExplorerTree()
 
         self.file_tree.setHeaderHidden(True)
@@ -2270,9 +2301,6 @@ class MainWindow(QMainWindow):
         self.file_tree.setMaximumWidth(
             500
         )
-
-        # Считаем количество строк
-        # для каждого файла.
 
         file_counts = {str(Path(document.file)): 0 for document in self.documents}
 
@@ -2298,15 +2326,13 @@ class MainWindow(QMainWindow):
                 + 1
             )
 
-        # Корень "Все файлы"
-
         all_files = sorted(
             file_counts.keys()
         )
 
         root_item = QTreeWidgetItem(
             [
-                QCoreApplication.translate("gui", "Все файлы ({0})").format(len(rows))
+                project_name or QCoreApplication.translate("ui_state", "Все файлы")
             ]
         )
 
@@ -2320,13 +2346,10 @@ class MainWindow(QMainWindow):
             root_item
         )
         root_item.setData(0, EXPLORER_ROLE, {"kind": "all", "path": None})
-
-        # Здесь будем помнить уже
-        # созданные папки.
+        root_item.setData(0, ROOT_COUNT_ROLE, len(rows))
+        root_item.setToolTip(0, f"<qt>{html.escape(root_item.text(0))}</qt>")
 
         folder_items = {}
-
-        # Создаём дерево.
 
         for file_path in all_files:
             # Display the same target path that export derives, while retaining
@@ -2336,9 +2359,6 @@ class MainWindow(QMainWindow):
 
             parent_item = None
             accumulated_parts = []
-
-            # Все части пути,
-            # кроме имени файла.
 
             for source_folder, folder_name in zip(path.parts[:-1], target_path.parts[:-1]):
                 accumulated_parts.append(
@@ -2417,8 +2437,6 @@ class MainWindow(QMainWindow):
                     existing_files,
                 )
 
-            # Сам файл
-
             file_name = target_path.name
 
             file_item = QTreeWidgetItem(
@@ -2444,9 +2462,6 @@ class MainWindow(QMainWindow):
                     file_item
                 )
 
-        # Показываем дерево раскрытым
-        # на первом этапе.
-
         self.file_tree.expandAll()
 
         self.file_tree.setCurrentItem(
@@ -2458,11 +2473,7 @@ class MainWindow(QMainWindow):
         )
         self.file_tree.sameItemClicked.connect(lambda item: self.file_selected(item, None))
 
-        # -------------------------
-        # Splitter
-        # -------------------------
-
-        self.sidebar = WorkspaceSidebar(self.file_tree, self.workspace_splitter)
+        self.sidebar = WorkspaceSidebar(self.file_tree, self.workspace_splitter, target_language=self.target_language)
         self.setCentralWidget(self.sidebar)
         self.global_search_box = self.sidebar.query_box
         self.global_search_results = self.sidebar.results
@@ -2473,6 +2484,11 @@ class MainWindow(QMainWindow):
         self._search_work_timer = QTimer(self)
         self._search_work_timer.setSingleShot(True)
         self._search_work_timer.timeout.connect(self._run_global_search)
+        self._search_refresh_timer = QTimer(self)
+        self._search_refresh_timer.setSingleShot(True)
+        self._search_refresh_timer.setInterval(120)
+        self._search_refresh_timer.timeout.connect(self.refresh_after_global_replace)
+        self._preserve_search_selection = False
         self.sidebar.searchChanged.connect(self.search_conditions_changed)
         self.model.dataChanged.connect(self.invalidate_search_reuse)
         self.model.modelReset.connect(self.invalidate_search_reuse)
@@ -2485,7 +2501,7 @@ class MainWindow(QMainWindow):
         self.global_search_results.itemActivated.connect(self.open_global_search_result)
         self.global_search_results.itemClicked.connect(self.open_global_search_result)
 
-        self.toggle_sidebar_action = QAction(QCoreApplication.translate("gui", "Показать/скрыть Sidebar"), self)
+        self.toggle_sidebar_action = QAction(QCoreApplication.translate("gui", "Показать / скрыть боковую панель"), self)
         self.toggle_sidebar_action.setShortcut(QKeySequence(SHORTCUTS["sidebar"]))
         self.toggle_sidebar_action.triggered.connect(self.sidebar.toggle)
         self.addAction(self.toggle_sidebar_action)
@@ -2517,6 +2533,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "token_inspector"):
             self.token_inspector.register(view)
         view.comment_popover = CommentPopover(view, self.model)
+        view.comment_popover.draftChanged.connect(self.file_dirty.draft_changed)
+        view.itemDelegate().draftChanged.connect(self.file_dirty.draft_changed)
         view.rowActionHovered.connect(view.comment_popover.hover)
         view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         view.customContextMenuRequested.connect(lambda pos: self.show_entry_menu(view, pos))
@@ -2526,27 +2544,25 @@ class MainWindow(QMainWindow):
         if self._vanilla_loaded:
             return
         if self._vanilla_loading:
-            # Existing synchronous callers (Search/navigation) still need ready
-            # rows on return. Reuse an in-flight hover load instead of exposing
-            # an empty reference or starting another loader/cache write.
+            # Synchronous callers reuse any pending hover load and return only when rows are ready.
             if self._vanilla_lookup_future is not None:
                 try:
                     rows, _ = self._vanilla_lookup_future.result()
                     self.apply_vanilla_rows(rows)
                 except (OSError, UnicodeError, ValueError) as error:
-                    self.statusBar().showMessage(QCoreApplication.translate("gui", "Справочник Stellaris недоступен: {0}").format(error), 15000)
+                    self.statusBar().showMessage(QCoreApplication.translate("gui", "Справочник базовой игры недоступен: {0}").format(error), 15000)
             return
         self._vanilla_loading = True
         try:
             rows = self._vanilla_loader()
             self.apply_vanilla_rows(rows)
         except (OSError, UnicodeError, ValueError) as error:
-            self.statusBar().showMessage(QCoreApplication.translate("gui", "Справочник Stellaris недоступен: {0}").format(error), 15000)
+            self.statusBar().showMessage(QCoreApplication.translate("gui", "Справочник базовой игры недоступен: {0}").format(error), 15000)
         finally:
             self._vanilla_loading = False
 
     def apply_vanilla_rows(self, rows):
-        """Publish results of the existing loader on the UI thread."""
+        """Publish loader results on the UI thread."""
         if self.vanilla_model is not None:
             self.vanilla_model.beginResetModel()
             self.vanilla_model.rows = rows
@@ -2562,7 +2578,7 @@ class MainWindow(QMainWindow):
         entry_filter.setSourceModel(self.model)
         self.secondary_proxy_model = (DocumentFilterProxy(entry_filter, self.documents, self)
                                       if self.documents else entry_filter)
-        self.vanilla_model = LocalizationListModel(self.vanilla_rows, self.undo_stack)
+        self.vanilla_model = LocalizationListModel(self.vanilla_rows, self.undo_stack, parent=self)
         self.vanilla_proxy_model = LocalizationFilterProxy()
         self.vanilla_proxy_model.setSourceModel(self.vanilla_model)
 
@@ -2650,14 +2666,18 @@ class MainWindow(QMainWindow):
             return
         if action == "copy_key":
             QApplication.clipboard().setText(row["key"])
-        elif action == "copy_en":
+        elif action == "copy_source":
             QApplication.clipboard().setText(row["new_text"] if row["new_text"] is not None else row.get("old_text") or "")
+        elif action == "copy_translation":
+            delegate = view.itemDelegate()
+            text = delegate.editor.toPlainText() if delegate.is_editing(index) else row.get("ru_text")
+            QApplication.clipboard().setText(text if text is not None else "")
         elif action == "diff":
             view.show_detailed_diff(index)
         elif action == "diagnostics":
             self.row_diagnostics_popover.open(view, index)
-        elif action == "comment" or action.startswith("inline_comment_"):
-            self.edit_ru_comment(view, index, action)
+        elif action == "comment":
+            view.comment_popover.toggle(index, action)
         else:
             source = self.entry_source(index)
             if not source.isValid() or source.model() is not self.model:
@@ -2743,8 +2763,10 @@ class MainWindow(QMainWindow):
         if (not isinstance(position, dict) or data.get("source", "mod") != "mod"
                 or not (position.get("current_entry_id") or position.get("top_entry_id"))):
             return False
+        generation = getattr(view, "_position_restore_generation", 0)
         def apply():
-            if bar.currentIndex() == index and (bar.tabData(index) or {}).get("position") == position:
+            if (getattr(view, "_position_restore_generation", 0) == generation
+                    and bar.currentIndex() == index and (bar.tabData(index) or {}).get("position") == position):
                 restore_position(view, position, self.entry_rows)
         if immediate:
             apply()
@@ -2810,7 +2832,7 @@ class MainWindow(QMainWindow):
 
     def translation_target_path(self, source_file):
         """Derived display path, using precisely the export mapping and prefix."""
-        return english_to_russian_path(self.source_prefix / source_file)
+        return english_to_target_path(self.source_prefix / source_file, self.target_language)
 
     def file_selected(
         self,
@@ -2825,7 +2847,9 @@ class MainWindow(QMainWindow):
             Qt.ItemDataRole.UserRole,
         )
 
-        title = current.text(0)
+        metadata = current.data(0, EXPLORER_ROLE) or {}
+        title = (QCoreApplication.translate("ui_state", "Все файлы")
+                 if metadata.get("kind") == "all" else current.text(0))
 
         # Убираем счётчик:
         # file.yml (350) -> file.yml
@@ -2844,25 +2868,93 @@ class MainWindow(QMainWindow):
         self.has_unsaved_changes = not clean
         self.setWindowTitle(self.project_title + ("" if clean else " *"))
 
+    def project_saved(self, project):
+        context = getattr(self, "_save_context", None)
+        if context is None or project.entries is not self.rows:
+            return
+        # Project calls this only after the manifest and saved payload commit.
+        context["committed"] = True
+        context["path"] = project.file_path
+        self._finish_save_state()
+
+    def _finish_save_state(self):
+        context = self._save_context
+        if context["finished"]:
+            return
+        context["finished"] = True
+
+        def finish(operation):
+            try:
+                operation()
+                return True
+            except Exception as error:
+                logging.getLogger(__name__).exception("Post-save state update failed")
+                context["warnings"].append(str(error))
+                return False
+
+        dirty_updated = finish(self.file_dirty.saved if context["standalone_snapshot"] is None else
+                               lambda: self.file_dirty.reset_saved(context["standalone_snapshot"]))
+        stack = self.undo_stack
+        unchanged_position = (stack.index() == context["index"]
+                              and (not stack.index() or stack.command(stack.index() - 1) is context["command"]))
+        if dirty_updated and unchanged_position and not self.file_dirty.any_dirty():
+            finish(stack.setClean)
+        else:
+            # Never move history back/forward merely to mark an older position.
+            finish(stack.resetClean)
+        if self.recovery is not None:
+            finish(self.recovery.saved)
+
     def save_changes(self):
+        if getattr(self, "_save_context", None) is not None:
+            return False
         if self.glossary is not None and not self.glossary.save():
             return False
         if self.save_callback is None:
             return False
         self.finish_project_editing()
+        stack = self.undo_stack
+        context = {"index": stack.index(),
+                   "command": stack.command(stack.index() - 1) if stack.index() else None,
+                   "committed": False, "finished": False, "path": "", "warnings": [],
+                   # Bound projects supply their exact committed payload. Legacy
+                   # standalone callbacks receive this pre-callback snapshot.
+                   "standalone_snapshot": ({row["entry_id"]: (entry_file(row), saved_user_state(row))
+                                            for row in self.rows if row.get("entry_id")}
+                                           if self.file_dirty._project is None else None)}
+        self._save_context = context
         try:
-            result = self.save_callback(self.rows)
-        except Exception as error:
-            QMessageBox.critical(self, QCoreApplication.translate("gui", "Не удалось сохранить проект"), str(error))
-            return False
-        self.undo_stack.setClean()
-        if self.recovery is not None:
-            self.recovery.saved()
-        self.statusBar().showMessage(
-            QCoreApplication.translate("gui", "Проект сохранён: {0}").format(result.get('project_path', '')), 8000,
-        )
+            try:
+                result = self.save_callback(self.rows)
+            except Exception as error:
+                if not context["committed"]:
+                    QMessageBox.critical(self, QCoreApplication.translate("gui", "Не удалось сохранить проект"), str(error))
+                    return False
+                logging.getLogger(__name__).exception("Save callback failed after confirmed commit")
+                context["warnings"].append(str(error))
+                result = {"project_path": context["path"]}
+            # Legacy standalone callbacks signal success by returning normally.
+            context["committed"] = True
+            self._finish_save_state()
+            context["warnings"].extend(result.get("post_save_errors", ()))
+        finally:
+            self._save_context = None
+        message = QCoreApplication.translate("gui", "Проект сохранён: {0}").format(result.get('project_path', ''))
+        if self.file_dirty.any_dirty() or not self.undo_stack.isClean():
+            message += QCoreApplication.translate("gui", " Более новые изменения ещё не сохранены.")
+        self.statusBar().showMessage(message, 8000)
         if self.ui_state is not None:
-            self.ui_state.save()
+            try:
+                self.ui_state.save()
+            except Exception as error:
+                logging.getLogger(__name__).exception("UI state update failed after project commit")
+                context["warnings"].append(str(error))
+        if context["warnings"]:
+            QMessageBox.warning(
+                self, QCoreApplication.translate("gui", "Проект сохранён с предупреждениями"),
+                QCoreApplication.translate("gui", "Данные проекта записаны на диск, но не удалось завершить дополнительную обработку:\n{0}")
+                .format("\n".join(context["warnings"])),
+            )
         return True
 
     def export_changes(self):
@@ -2876,8 +2968,13 @@ class MainWindow(QMainWindow):
         if result is None:
             return
         self.statusBar().showMessage(
-            QCoreApplication.translate("gui", "Экспортировано файлов: {0} | Без перевода: {1} | {2}").format(result['files'], result['missing'], result['output_path']), 8000,
+            QCoreApplication.translate("gui", "Экспортировано файлов: {0} | Записей без перевода: {1} | {2}").format(result['files'], result['missing'], result['output_path']), 8000,
         )
+        if result.get("cleanup_warnings"):
+            QMessageBox.warning(
+                self, QCoreApplication.translate("gui", "Экспорт выполнен"),
+                "\n\n".join(dict.fromkeys(result["cleanup_warnings"])),
+            )
 
     def deploy_changes(self):
         if self.deploy_callback is None or not self.save_changes():
@@ -2885,7 +2982,7 @@ class MainWindow(QMainWindow):
         try:
             result = self.deploy_callback()
         except Exception as error:
-            QMessageBox.critical(self, QCoreApplication.translate("gui", "Не удалось загрузить локализацию в папку mod"), str(error))
+            QMessageBox.critical(self, QCoreApplication.translate("gui", "Не удалось загрузить локализацию в мод перевода"), str(error))
             return
         if result is not None:
             removed = QCoreApplication.translate("gui", " | Удалено файлов: {0}").format(result['deleted']) if result["deleted"] else ""
@@ -2897,12 +2994,22 @@ class MainWindow(QMainWindow):
             return
         self.finish_project_editing()
         if not self.undo_stack.isClean():
-            choice = QMessageBox.question(
-                self, QCoreApplication.translate("gui", "Закрыть проект"), QCoreApplication.translate("gui", "Сохранить изменения перед закрытием?"),
+            box = QMessageBox(self)
+            box.setWindowTitle(QCoreApplication.translate("gui", "Закрыть проект"))
+            box.setText(QCoreApplication.translate("gui", "Несохранённые изменения"))
+            box.setInformativeText(QCoreApplication.translate("gui", "Сохранить изменения перед закрытием проекта?"))
+            box.setStandardButtons(
                 QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
-                | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Save,
-            )
+                | QMessageBox.StandardButton.Cancel)
+            for standard, caption in (
+                    (QMessageBox.StandardButton.Save, QCoreApplication.translate("gui", "Сохранить")),
+                    (QMessageBox.StandardButton.Discard, QCoreApplication.translate("gui", "Не сохранять")),
+                    (QMessageBox.StandardButton.Cancel, QCoreApplication.translate("gui", "Отмена"))):
+                box.button(standard).setText(caption)
+            box.setDefaultButton(QMessageBox.StandardButton.Save)
+            box.setEscapeButton(QMessageBox.StandardButton.Cancel)
+            choice = exec_confirmation(box, unsaved_changes=True)
+            box.deleteLater()
             if choice == QMessageBox.StandardButton.Cancel:
                 if self.glossary is not None:
                     self.glossary.cancel_close()
@@ -2913,9 +3020,16 @@ class MainWindow(QMainWindow):
                     self.glossary.cancel_close()
                 event.ignore()
                 return
+            if choice == QMessageBox.StandardButton.Save and (not self.undo_stack.isClean() or self.file_dirty.any_dirty()):
+                # A post-save observer may have introduced a newer unsaved edit.
+                if self.glossary is not None:
+                    self.glossary.cancel_close()
+                event.ignore()
+                return
         if self.recovery is not None:
             self.recovery.finish(discard=True)
         event.accept()
+        self.file_dirty.dispose()
         self.workspace_status.dispose()
         self.sidebar.search_timer.stop()
         self.invalidate_global_search()
@@ -2974,8 +3088,6 @@ class MainWindow(QMainWindow):
 
         preview_index = None
 
-        # Ищем единственную временную
-        # вкладку глобального поиска.
         for index in range(
             self.secondary_tab_bar.count()
         ):
@@ -2995,10 +3107,6 @@ class MainWindow(QMainWindow):
 
         title = self.translation_target_path(file_path).name if file_path is not None else QCoreApplication.translate("gui", "Без файла")
 
-        # -------------------------
-        # Preview ещё не существует
-        # -------------------------
-
         if preview_index is None:
             self.add_secondary_tab(
                 title,
@@ -3010,12 +3118,7 @@ class MainWindow(QMainWindow):
 
             return
 
-        # -------------------------
-        # Preview уже существует
-        # -------------------------
-
-        # Сначала сохраняем старое состояние,
-        # пока мы ещё НЕ записали новый source_row.
+        # Состояние вкладки сохраняется до изменения source_row.
         if (
             preview_index
             == self.secondary_current_tab_index
@@ -3042,9 +3145,7 @@ class MainWindow(QMainWindow):
 
         self.show_secondary_panel()
 
-        # Если вкладка была другой —
-        # переключение само вызовет
-        # secondary_tab_changed().
+        # Переключение вкладки вызовет secondary_tab_changed().
         if (
             self.secondary_tab_bar.currentIndex()
             != preview_index
@@ -3053,9 +3154,7 @@ class MainWindow(QMainWindow):
                 preview_index
             )
 
-        # Если Preview уже была активной,
-        # currentChanged не сработает,
-        # поэтому применяем новое состояние вручную.
+        # Для уже активной Preview currentChanged не сработает; состояние применяется вручную.
         else:
             self.apply_secondary_tab(
                 preview_index
@@ -3091,8 +3190,6 @@ class MainWindow(QMainWindow):
 
         preview_index = None
 
-        # Используем ту же единственную
-        # временную Preview-вкладку.
         for index in range(
             self.secondary_tab_bar.count()
         ):
@@ -3110,7 +3207,7 @@ class MainWindow(QMainWindow):
                 preview_index = index
                 break
 
-        title = Path(file_path).name if file_path is not None else "Vanilla"
+        title = Path(file_path).name if file_path is not None else QCoreApplication.translate("sidebar", "Базовая игра")
 
         if preview_index is None:
             self.add_secondary_tab(
@@ -3164,8 +3261,65 @@ class MainWindow(QMainWindow):
     def workspace_edit_action(self, command, fallback):
         if self.glossary is not None and (self.tab_bar.tabData(self.tab_bar.currentIndex()) or {}).get("kind") == "glossary":
             getattr(self.glossary.page().current_editor(), command)()
+        elif command in ("undo", "redo"):
+            self.project_history_action(redo=command == "redo")
         else:
             fallback()
+
+    def _history_entry_id(self, command):
+        if command is None:
+            return None
+        if type(command) in (EditTranslationCommand, AcceptTranslationCommand, EditCommentCommand, IgnoreWarning):
+            return command.entry_id if command.model is self.model else None
+        if command.childCount():
+            # Save+confirm of one entry may be a macro. Unknown/batch commands
+            # and macros affecting several identities never request a jump.
+            targets = [self._history_entry_id(command.child(i)) for i in range(command.childCount())]
+            if targets[0] is not None and all(target == targets[0] for target in targets):
+                return targets[0]
+        return None
+
+    def _history_has_editor(self):
+        for view in (self.list_view, self.secondary_list_view):
+            if view is None:
+                continue
+            editor = getattr(view.itemDelegate(), "editor", None)
+            comment = getattr(view, "comment_popover", None)
+            if editor is not None or (comment is not None and comment.isVisible() and comment.editable):
+                return True
+        return False
+
+    def project_history_action(self, *, redo=False):
+        """Run project history first; reveal single-entry changes after model updates."""
+        stack = self.undo_stack
+        before = stack.index()
+        number = before if redo else before - 1
+        command = stack.command(number) if 0 <= number < stack.count() else None
+        find_context = (getattr(command, "local_find_context", None)
+                        if getattr(command, "origin", None) == "local_find"
+                        and getattr(command, "model", None) is self.model else None)
+        entry_id = find_context.hit[0] if find_context is not None else self._history_entry_id(command)
+        blocked = self._history_has_editor()
+        (stack.redo if redo else stack.undo)()
+        after = stack.index()
+        if after == before:
+            return
+        self._history_navigation_serial += 1
+        serial = self._history_navigation_serial
+        # Changing tabs/filters would finish a live draft and could push a new
+        # command, discarding Redo. History still runs, but navigation must wait
+        # for a later user operation after the editor has been closed normally.
+        if entry_id is None or blocked:
+            return
+
+        def reveal():
+            if (serial == self._history_navigation_serial and stack.index() == after
+                    and not self._history_has_editor()):
+                if find_context is not None:
+                    self.local_find.restore_replacement_history(find_context, redo=redo)
+                else:
+                    self.open_workspace_entry(entry_id, from_history=True)
+        QTimer.singleShot(0, self.list_view, reveal)
 
     def open_glossary_search_result(self, item):
         data = item.data(Qt.ItemDataRole.UserRole)
@@ -3230,6 +3384,9 @@ class MainWindow(QMainWindow):
     def invalidate_search_reuse(self, *args):
         self._search_data_version += 1
         self._search_signatures.clear()
+        if self.sidebar.query_box.text() and (
+                self.sidebar.replace_expanded or self.sidebar.query_scope.currentData() in ("mod", "both")):
+            self._search_refresh_timer.start()
 
     def prepare_global_replace(self, scope, **target):
         """Prepare from the current sidebar fields; no translation writes."""
@@ -3283,18 +3440,24 @@ class MainWindow(QMainWindow):
         replacement = json.dumps(self.sidebar.replacement_box.text(), ensure_ascii=False)
         dialog = QMessageBox(self)
         dialog.setWindowTitle(QCoreApplication.translate("gui", "Подтвердить замену"))
-        dialog.setIcon(QMessageBox.Icon.Question)
         dialog.setTextFormat(Qt.TextFormat.PlainText)
         dialog.setText(f"{details}\n\n{query} → {replacement}")
         apply_button = dialog.addButton(QCoreApplication.translate("gui", "Заменить"), QMessageBox.ButtonRole.AcceptRole)
         cancel_button = dialog.addButton(QCoreApplication.translate("gui", "Отмена"), QMessageBox.ButtonRole.RejectRole)
         dialog.setDefaultButton(cancel_button)
-        dialog.exec()
-        return dialog.clickedButton() == apply_button
+        dialog.setEscapeButton(cancel_button)
+        exec_confirmation(dialog)
+        accepted = dialog.clickedButton() == apply_button
+        dialog.deleteLater()
+        return accepted
 
     def refresh_after_global_replace(self):
-        # dataChanged already invalidated reuse; request_search handles the list.
-        self.sidebar.request_search()  # One refresh after the complete command, not per row.
+        # Batch completion supersedes the debounced per-row notifications.
+        self._search_refresh_timer.stop()
+        if self.sidebar.query_box.text():
+            self.perform_global_search(
+                self.sidebar.query_box.text(), self.sidebar.query_mode.currentData(),
+                self.sidebar.query_scope.currentData(), preserve_results=True)
 
     def search_signature(self, text=None, mode=None, scope=None, replacing=None):
         s = self.sidebar
@@ -3315,26 +3478,29 @@ class MainWindow(QMainWindow):
         if self.search_signature() not in self._search_signatures:
             self.invalidate_global_search()
 
-    def invalidate_global_search(self):
+    def invalidate_global_search(self, *, keep_results=False):
         self._search_signatures.clear()
         self._search_generation += 1
         self._search_work_timer.stop()
+        self._search_refresh_timer.stop()
         self._pending_search = None
-        self.global_search_results.clear()
-        self.sidebar.search_status.clear()
+        self._preserve_search_selection = keep_results
+        if not keep_results:
+            self.global_search_results.clear()
+            self.sidebar.search_status.clear()
 
-    def perform_global_search(self, text, search_mode="auto", scope="mod"):
+    def perform_global_search(self, text, search_mode="text", scope="mod", *, preserve_results=False):
         self.sidebar.search_timer.stop()
         signature = self.search_signature(text, search_mode, scope)
         if signature in self._search_signatures:
             return  # Keep the actual items, selection and scroll position intact.
-        self.invalidate_global_search()
+        self.invalidate_global_search(keep_results=preserve_results and bool(signature[0]))
         query, mode, scope, sensitive, replacing = signature[:5]
         if not query:
             return
         load = scope in ("vanilla", "both") and not self._vanilla_loaded
         self._pending_search = (self._search_generation, text, query, mode, scope, load, replacing, sensitive)
-        self.sidebar.search_status.setText(QCoreApplication.translate("gui", "Загрузка Vanilla…") if load else QCoreApplication.translate("gui", "Поиск…"))
+        self.sidebar.search_status.setText(QCoreApplication.translate("gui", "Загрузка справочника базовой игры…") if load else QCoreApplication.translate("gui", "Поиск…"))
         # Yield normally to Qt; no nested processEvents or synchronous repaint.
         self._search_work_timer.start(0)
 
@@ -3350,7 +3516,7 @@ class MainWindow(QMainWindow):
             if generation != self._search_generation:
                 return
             if not self._vanilla_loaded and scope == "vanilla":
-                self.sidebar.search_status.setText(QCoreApplication.translate("gui", "Vanilla недоступна. Проверьте папку игры и повторите поиск."))
+                self.sidebar.search_status.setText(QCoreApplication.translate("gui", "Справочник базовой игры недоступен. Проверьте папку игры и повторите поиск."))
                 self._pending_search = None
                 return
             self._pending_search = (generation, text, query, mode, scope, False, replacing, sensitive)
@@ -3369,7 +3535,7 @@ class MainWindow(QMainWindow):
             if len(matches) > RESULT_LIMIT:
                 break
         glossary_matches = []
-        if not replacing and scope in ("mod", "both") and len(matches) <= RESULT_LIMIT and self.glossary is not None:
+        if not replacing and mode != "key" and scope in ("mod", "both") and len(matches) <= RESULT_LIMIT and self.glossary is not None:
             glossary_matches = self.glossary.page().search_text(
                 text, limit=RESULT_LIMIT + 1 - len(matches), case_sensitive=sensitive)
         if generation != self._search_generation:
@@ -3388,18 +3554,48 @@ class MainWindow(QMainWindow):
         glossary_matches = glossary_matches[:RESULT_LIMIT - len(matches)]
         self._pending_search = None
 
+        results = self.global_search_results
+        previous = None
+        if self._preserve_search_selection:
+            item = results.currentItem()
+            previous = (self._global_result_identity(item), item is not None and item.isSelected(),
+                        results.verticalScrollBar().value())
         self.global_search_results.populate(matches, glossary_matches, query, mode, case_sensitive=sensitive,
-                                            mod_display_path=self.translation_target_path)
+                                            mod_display_path=self.translation_target_path,
+                                            target_language=self.target_language)
         count = len(matches) + len(glossary_matches)
         status = (QCoreApplication.translate("gui", "{0}+ результатов · показаны первые {1}").format(RESULT_LIMIT, RESULT_LIMIT) if truncated
                   else QCoreApplication.translate("gui", "Результатов: {0}").format(count))
         if scope == "both" and not self._vanilla_loaded:
-            status += QCoreApplication.translate("gui", " · Vanilla недоступна")
+            status += QCoreApplication.translate("gui", " · Справочник базовой игры недоступен")
         self.sidebar.search_status.setText(status)
         if not count:
             item = QListWidgetItem(QCoreApplication.translate("gui", "Ничего не найдено."))
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.global_search_results.addItem(item)
+        if previous is not None:
+            identity, selected, scroll = previous
+            with QSignalBlocker(results):
+                results.clearSelection()
+                results.setCurrentRow(-1)
+                if identity is not None:
+                    for number in range(results.count()):
+                        item = results.item(number)
+                        if self._global_result_identity(item) == identity:
+                            results.setCurrentItem(item, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                                                   if selected else QItemSelectionModel.SelectionFlag.NoUpdate)
+                            break
+                results.doItemsLayout()
+                results.verticalScrollBar().setValue(scroll)
+
+    @staticmethod
+    def _global_result_identity(item):
+        data = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if not isinstance(data, dict):
+            return None
+        if data.get("entry_id"):
+            return data.get("source"), data["entry_id"]
+        return data
 
     def copy_selected_text(self):
         self.copy_entries(self.active_localization_view(), "text")
@@ -3497,8 +3693,6 @@ class MainWindow(QMainWindow):
             )
         )
 
-        # Проверяем, не открыта ли
-        # такая вкладка уже.
         for index in range(
             self.tab_bar.count()
         ):
@@ -3525,19 +3719,35 @@ class MainWindow(QMainWindow):
         )
 
 
-    def open_workspace_entry(self, entry_id):
-        """Open an exact project entry through ordinary file tabs/position restore."""
+    def open_workspace_entry(self, entry_id, *, from_history=False, position=True):
+        """Open an exact entry; history may defer positioning to a saved search hit."""
         number = self.entry_rows.get(entry_id)
         if number is None:
             return
         row = self.model.rows[number]
+        if row.get("entry_id") != entry_id or (from_history and self._history_has_editor()):
+            return
         file = row.get("new_file") or row.get("old_file")
         if file is None:
             return
-        self.open_workspace_tab(self.translation_target_path(file).name, [file])
+        view = self.list_view
+        if from_history:
+            view._position_restore_generation = getattr(view, "_position_restore_generation", 0) + 1
+            mapped = self.proxy_model.mapFromSource(self.model.index(number, 0))
+            if view.isVisible() and mapped.isValid():
+                if position:
+                    view.reveal_card(mapped)
+                self.save_current_tab_state()
+                return
+        data = self.tab_bar.tabData(self.tab_bar.currentIndex()) or {}
+        already_open = (from_history and data.get("kind", "normal") == "normal"
+                        and (data.get("files") is None or str(file) in data.get("files", ())))
+        if not already_open:
+            self.open_workspace_tab(self.translation_target_path(file).name, [file])
         index = self.tab_bar.currentIndex()
         data = self.tab_bar.tabData(index) or {}
-        if data.get("kind", "normal") != "normal" or data.get("files") != self.normalize_tab_files([file]):
+        if (data.get("kind", "normal") != "normal"
+                or (not already_open and data.get("files") != self.normalize_tab_files([file]))):
             return  # A pending editor may have declined the tab switch.
         if not self.proxy_model.mapFromSource(self.model.index(number, 0)).isValid():
             # An explicit jump must reveal its target even under a status filter.
@@ -3545,6 +3755,17 @@ class MainWindow(QMainWindow):
                 if button.property("filter_mode") == "ALL":
                     button.click()
                     break
+        if from_history:
+            view._position_restore_generation = getattr(view, "_position_restore_generation", 0) + 1
+            mapped = self.proxy_model.mapFromSource(self.model.index(number, 0))
+            if not mapped.isValid() and self.proxy_model.search_text:
+                self.proxy_model.set_search_text("")
+                mapped = self.proxy_model.mapFromSource(self.model.index(number, 0))
+            if mapped.isValid():
+                if position:
+                    view.reveal_card(mapped)
+                self.save_current_tab_state()
+            return
         data["position"] = {"current_entry_id": entry_id, "top_entry_id": entry_id, "top_offset": 0}
         self.tab_bar.setTabData(index, data)
         self.restore_saved_position(self.list_view, self.tab_bar, index, data)
@@ -3616,8 +3837,6 @@ class MainWindow(QMainWindow):
                 return
         self.list_view.finish_editing()
 
-        # Сохраняем позицию
-        # предыдущей вкладки.
         self.save_current_tab_state()
 
         data = self.tab_bar.tabData(
@@ -3669,8 +3888,6 @@ class MainWindow(QMainWindow):
         if self.restore_saved_position(self.list_view, self.tab_bar, index, data):
             return
 
-        # После фильтрации возвращаем
-        # позицию выбранной строки.
         source_row = data.get(
             "source_row"
         )
@@ -3701,15 +3918,32 @@ class MainWindow(QMainWindow):
         )
 
         view = self.list_view
+        generation = getattr(view, "_position_restore_generation", 0)
         QTimer.singleShot(
             0,
             view,
             lambda value=scroll_value:
             view
             .verticalScrollBar()
-            .setValue(value),
+            .setValue(value) if getattr(view, "_position_restore_generation", 0) == generation else None,
         )
 
+
+    def is_unrelated_tab_close(self, view, global_position):
+        """A close button elsewhere must not implicitly commit this comment draft."""
+        for bar, owner in ((self.tab_bar, self.list_view),
+                           (self.secondary_tab_bar, self.secondary_list_view)):
+            if not bar.isVisible():
+                continue
+            index = bar.tabAt(bar.mapFromGlobal(global_position))
+            if index < 0:
+                continue
+            for side in (QuietTabBar.ButtonPosition.LeftSide, QuietTabBar.ButtonPosition.RightSide):
+                button = bar.tabButton(index, side)
+                if (button is not None and button.isVisible() and button.isEnabled()
+                        and button.rect().contains(button.mapFromGlobal(global_position))):
+                    return owner is not view or index != bar.currentIndex()
+        return False
 
     def close_workspace_tab(
         self,
@@ -3721,6 +3955,9 @@ class MainWindow(QMainWindow):
         if data.get("kind") == "glossary" or data.get("pinned"):
             return
 
+        active = index == self.tab_bar.currentIndex()
+        if active:
+            self.list_view.finish_editing()
         self.save_current_tab_state()
         # Read again after capturing the active tab's latest pixel position.
         data = self.tab_bar.tabData(index) or {}
@@ -3736,9 +3973,14 @@ class MainWindow(QMainWindow):
         elif index < self.current_tab_index:
             self.current_tab_index -= 1
 
-        self.tab_bar.removeTab(
-            index
-        )
+        if active:
+            self.tab_bar.removeTab(index)
+        else:
+            # Removing a preceding tab changes only the numeric current index,
+            # not the active file. Do not reapply it or finish its live draft.
+            with QSignalBlocker(self.tab_bar):
+                self.tab_bar.removeTab(index)
+            self.tab_bar.refresh_close_buttons()
 
         if self.tab_bar.count() == 0:
             self.open_glossary_tab()
@@ -3758,6 +4000,16 @@ class MainWindow(QMainWindow):
             break
         if skipped:
             self.statusBar().showMessage(QCoreApplication.translate("gui", "Пропущены закрытые вкладки файлов, которых больше нет в источнике."), 5000)
+
+    def toggle_change_markers(self, enabled):
+        try:
+            self._view_settings.set_show_change_markers(enabled)
+        except OSError as error:
+            with QSignalBlocker(self.change_markers_button):
+                self.change_markers_button.setChecked(self._view_settings.show_change_markers)
+            QMessageBox.warning(self, self.change_markers_button.toolTip(), str(error))
+            return
+        self.list_view.change_overview.set_enabled(enabled)
 
     def toggle_secondary_panel(self):
         if not self.secondary_widget.isHidden():
@@ -3833,9 +4085,6 @@ class MainWindow(QMainWindow):
                 file_paths
             )
         )
-
-        # Не создаём дубликат
-        # обычной вкладки.
 
         for index in range(
             self.secondary_tab_bar.count()
@@ -4010,7 +4259,6 @@ class MainWindow(QMainWindow):
             "mod",
         )
 
-        # Выбираем источник данных.
         if source == "stellaris":
             source_model = self.vanilla_model
             self.ensure_vanilla()
@@ -4019,8 +4267,6 @@ class MainWindow(QMainWindow):
             source_model = self.model
             proxy_model = self.secondary_proxy_model
 
-        # Нижний QListView может переключаться
-        # между модом и Stellaris.
         if (
             self.secondary_list_view.model()
             is not proxy_model
@@ -4042,8 +4288,6 @@ class MainWindow(QMainWindow):
                 set(file_paths)
             )
 
-        # Кнопка закрепления показывается
-        # только для временного Preview.
         if hasattr(
             self,
             "pin_preview_button",
@@ -4119,7 +4363,6 @@ class MainWindow(QMainWindow):
         if index < 0:
             return
 
-        # Сохраняем состояние предыдущей вкладки.
         self.save_secondary_tab_state()
 
         self.apply_secondary_tab(
@@ -4130,15 +4373,25 @@ class MainWindow(QMainWindow):
         self,
         index,
     ):
+        if not 0 <= index < self.secondary_tab_bar.count():
+            return
+        active = index == self.secondary_tab_bar.currentIndex()
+        if active and self.secondary_list_view is not None:
+            # There may be no next tab to call apply_secondary_tab(), so commit
+            # before removing even the last tab or hiding its view.
+            self.secondary_list_view.finish_editing()
         self.save_secondary_tab_state()
         if index == self.secondary_current_tab_index:
             self.secondary_current_tab_index = -1
         elif index < self.secondary_current_tab_index:
             self.secondary_current_tab_index -= 1
 
-        self.secondary_tab_bar.removeTab(
-            index
-        )
+        if active:
+            self.secondary_tab_bar.removeTab(index)
+        else:
+            with QSignalBlocker(self.secondary_tab_bar):
+                self.secondary_tab_bar.removeTab(index)
+            self.secondary_tab_bar.refresh_close_buttons()
 
         if (
             self.secondary_tab_bar.count()
@@ -4181,8 +4434,6 @@ class MainWindow(QMainWindow):
         ):
             return
 
-        # После закрепления эта вкладка
-        # перестаёт считаться временной.
         data["kind"] = "normal"
 
         self.secondary_tab_bar.setTabData(
@@ -4239,8 +4490,7 @@ class MainWindow(QMainWindow):
 
         lines = clipboard_text.split("\n")
 
-        # Пустые строки между переводами
-        # не считаем отдельными переводами.
+        # Пустые строки не считаются отдельными переводами.
         lines = [
             line
             for line in lines
@@ -4294,10 +4544,6 @@ class MainWindow(QMainWindow):
         self.mod_exact_keys.clear()
         self.vanilla_exact_keys.clear()
 
-        # -------------------------
-        # Текущий мод
-        # -------------------------
-
         for source_row, row in enumerate(
             self.rows
         ):
@@ -4347,10 +4593,6 @@ class MainWindow(QMainWindow):
             ).append(
                 source_row
             )
-
-        # -------------------------
-        # Vanilla Stellaris
-        # -------------------------
 
         for source_row, row in enumerate(
             self.vanilla_rows

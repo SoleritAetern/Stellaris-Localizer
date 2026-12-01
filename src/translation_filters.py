@@ -6,10 +6,16 @@ from unicodedata import name
 from .text_selection import construction_spans
 
 
+@lru_cache(maxsize=1024)
+def _is_latin_letter(char):
+    # Unicode classification is independent of the project and surrounding text.
+    # Bound the cache; repeated prose characters need no repeated name lookup.
+    return char.isalpha() and (char.isascii() or "LATIN" in name(char, ""))
+
+
 def _contains_latin_letters(text):
     # No word-length or language heuristic: even one letter is significant.
-    return any(char.isalpha() and (char.isascii() or "LATIN" in name(char, ""))
-               for char in text)
+    return any(map(_is_latin_letter, text))
 
 
 @lru_cache(maxsize=4096)

@@ -9,6 +9,7 @@ from time import perf_counter
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from .mod_discovery import inspect_mod, iter_mods, path_identity
+from .languages import DEFAULT_TARGET_LANGUAGE, get_target_language
 
 
 def _shutdown(executor, lifetime, *args):
@@ -16,13 +17,14 @@ def _shutdown(executor, lifetime, *args):
     executor.shutdown(wait=False, cancel_futures=True)
 
 
-def _discover(roots, messages, cancel, lifetime):
+def _discover(roots, messages, cancel, lifetime, target_language=DEFAULT_TARGET_LANGUAGE):
     cancelled = lambda: cancel.is_set() or lifetime.is_set()
     started = flushed = perf_counter()
     batch = []
     sources = set()
     try:
-        for info in iter_mods(*roots, cancelled=cancelled, source_available=sources.add):
+        for info in iter_mods(*roots, cancelled=cancelled, source_available=sources.add,
+                              target_language=target_language):
             batch.append(info)
             if len(batch) >= 12 or perf_counter() - flushed >= .08:
                 messages.put(("batch", batch))
@@ -36,11 +38,12 @@ def _discover(roots, messages, cancel, lifetime):
         messages.put(("done", (perf_counter() - started, frozenset(sources))))
 
 
-def _inspect(path, messages, cancel, lifetime):
+def _inspect(path, messages, cancel, lifetime, target_language=DEFAULT_TARGET_LANGUAGE):
     if cancel.is_set() or lifetime.is_set():
         return
     try:
-        info = inspect_mod(path, manual=True, cancelled=lambda: cancel.is_set() or lifetime.is_set())
+        info = inspect_mod(path, manual=True, cancelled=lambda: cancel.is_set() or lifetime.is_set(),
+                           target_language=target_language)
     except CancelledError:
         return
     except (OSError, ValueError, RuntimeError):
@@ -56,14 +59,16 @@ class ModCatalog(QObject):
     inspected = Signal(object)
     loadingChanged = Signal(bool)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, target_language=DEFAULT_TARGET_LANGUAGE):
         super().__init__(parent)
+        self.target_language = get_target_language(target_language).id
         self.items = {}
         self.loading = False
         self.elapsed = None
         self.sources_available = None
         self.available_sources = frozenset()
         self.mods_directory = None
+        self.workshop_directory = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mod-discovery")
         self._lifetime = Event()
         self._cancel = Event()
@@ -89,18 +94,25 @@ class ModCatalog(QObject):
         self.sources_available = None
         self.available_sources = frozenset()
         self.mods_directory = mods_directory
+        self.workshop_directory = workshop_directory
         self.reset.emit()
         self.loadingChanged.emit(True)
         self._executor.submit(_discover, (mods_directory, workshop_directory),
-                              self._messages, self._cancel, self._lifetime)
+                              self._messages, self._cancel, self._lifetime, self.target_language)
         self._timer.start()
+
+    def set_target_language(self, target_language):
+        language = get_target_language(target_language).id
+        if language != self.target_language:
+            self.target_language = language
+            self.start(self.mods_directory, self.workshop_directory)
 
     def inspect_path(self, path):
         identity = path_identity(path)
         if self._lifetime.is_set() or identity in self._pending:
             return
         self._pending.add(identity)
-        self._executor.submit(_inspect, path, self._messages, self._cancel, self._lifetime)
+        self._executor.submit(_inspect, path, self._messages, self._cancel, self._lifetime, self.target_language)
         self._timer.start()
 
     def _collect(self):

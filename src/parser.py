@@ -3,6 +3,7 @@ from pathlib import Path
 
 from src.diagnostics import Diagnostic, text_diagnostics, duplicate_diagnostics
 from src.localization_syntax import AutoFix, ENTRY_PATTERN, PREFIX_PATTERN, VALUE_PATTERN, parse_entry_line, disabled_entry_parts
+from src.languages import get_language
 
 
 HEADER_PATTERN = re.compile(r'^l_[A-Za-z][A-Za-z0-9_]*:\s*(?:#.*)?$')
@@ -92,20 +93,12 @@ def parse_localization_file(file_path, root_path, *, diagnostics=None, source=No
 
 def parse_localization_folder(folder_path, language=None, *, diagnostics=None, source=None, auto_fixes=None,
                               collect_diagnostics=True):
-    """Parse entries normally; reference-only callers can skip unused diagnostics."""
+    """Parse a registered language; reference callers can skip diagnostics."""
     all_entries = []
     collected = (diagnostics if diagnostics is not None else []) if collect_diagnostics else None
     fixes = auto_fixes if auto_fixes is not None else []
 
-    if language == "english":
-        pattern = "*_l_english.yml"
-
-    elif language == "russian":
-        pattern = "*_l_russian.yml"
-
-    else:
-        pattern = "*.yml"
-
+    pattern = get_language(language).file_pattern
     files = sorted(Path(folder_path).rglob(pattern))
 
     for file_path in files:

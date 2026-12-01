@@ -4,8 +4,10 @@ from PySide6.QtCore import QCoreApplication, QThread, Qt, Signal, Slot, QT_TRANS
 from PySide6.QtWidgets import QDialog, QLabel, QProgressBar, QVBoxLayout
 
 from . import theme
-from .mod_selector import russian_localisation
+from .mod_selector import translation_localisation
 from .project import Project
+from .paths import previous_localisation
+from .languages import DEFAULT_TARGET_LANGUAGE, get_target_language
 
 
 _PHASES = {
@@ -22,12 +24,14 @@ _PHASES = {
 class ProjectCreationJob(QThread):
     phaseChanged = Signal(str)
 
-    def __init__(self, root, name, *, source_mod_root, old_en, translation_root, parent):
+    def __init__(self, root, name, *, source_mod_root, old_en, translation_root, parent,
+                 target_language=DEFAULT_TARGET_LANGUAGE):
         super().__init__(parent)
         # Only immutable form values cross into run(), never widgets/settings.
         self.root, self.name = root, name
         self.source_mod_root = source_mod_root
         self.old_en, self.translation_root = old_en, translation_root
+        self.target_language = get_target_language(target_language).id
         self.project = None
         self.error = None
 
@@ -35,11 +39,16 @@ class ProjectCreationJob(QThread):
         try:
             self.phaseChanged.emit("preparing_files")
             translation = self.translation_root.resolve() if self.translation_root is not None else None
-            initial_ru = russian_localisation(translation) if translation is not None else None
+            initial_ru = translation_localisation(translation, self.target_language) if translation is not None else None
+            # Revalidate roots in the worker; direct folders use Project.create(new_en=...).
+            selected = self.source_mod_root.resolve()
+            source = previous_localisation(selected)
+            source_args = ({"source_mod_root": selected} if source == (selected / "localisation").resolve()
+                           else {"new_en": source})
             self.project = Project.create(
-                self.root, self.name, source_mod_root=self.source_mod_root,
+                self.root, self.name, **source_args,
                 old_en=self.old_en, initial_ru=initial_ru, deploy_mod_root=translation,
-                progress=self.phaseChanged.emit,
+                progress=self.phaseChanged.emit, target_language=self.target_language,
             )
         except Exception as error:
             self.error = str(error)

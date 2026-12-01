@@ -24,7 +24,17 @@ def refresh_baseline(row, revision_id=None):
         row["current_revision_id"] = revision_id
     translated = has_translation(row)
     current = row.get("section") == "CURRENT"
-    if current and is_whitespace_text(row.get("new_text")):
+    # Restored user text must survive every subsequent refresh (including load
+    # and RU edits), not just the first restore_translation() call. Ordinary
+    # empty-source fallbacks retain the existing normalization policy.
+    preserve_restored = (row.get("restored_from_archive")
+                         and ((translated and row.get("ru_text") != row.get("new_text"))
+                              or row.get("restored_needs_confirmation", False)
+                              or row.get("accepted_source_text") != row.get("new_text")))
+    preserve_transition = (translated and row.get("ru_text") != row.get("new_text")
+                           and ((row.get("old_text") is not None and not is_whitespace_text(row["old_text"]))
+                                or row.get("needs_review", False)))
+    if current and is_whitespace_text(row.get("new_text")) and not (preserve_restored or preserve_transition):
         # This is an exact source value requiring no translation. Keep the
         # accepted history/origin intact if a later revision adds real text.
         row.update(ru_text=row["new_text"], needs_review=False, translation_status="OK",
@@ -44,7 +54,10 @@ def refresh_baseline(row, revision_id=None):
         row["translation_status"] = "UNTRANSLATED" if row["source_status"] == "NEW" else "MISSING"
     else:
         row["translation_status"] = "NEED_UPDATE" if row["needs_review"] else "OK"
-    if current and (translated or row.get("restored_from_archive")):
+    # None means there is no confirmed EN to compare with, not an empty EN.
+    # Editing RU must not turn that absence into a full-text addition.
+    if (current and row["accepted_source_text"] is not None
+            and (translated or row.get("restored_from_archive"))):
         row["source_diff"] = build_source_diff(row["accepted_source_text"], row["new_text"])
     elif current:
         row["source_diff"] = [{"type": "equal", "text": row["new_text"]}]

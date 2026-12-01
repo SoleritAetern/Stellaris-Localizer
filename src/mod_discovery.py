@@ -1,12 +1,13 @@
 """Mod metadata discovery. Never reads or parses localization file contents."""
 
 from concurrent.futures import CancelledError
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
 
 from .paths import mod_localisation
+from .languages import DEFAULT_TARGET_LANGUAGE, SOURCE_LANGUAGE, get_language, get_target_language
 
 LOCAL = "LOCAL"
 WORKSHOP = "WORKSHOP"
@@ -20,6 +21,15 @@ class ModInfo:
     russian: int | None
     state: str = "ready"
     sources: frozenset[str] = frozenset()
+    language_counts: tuple[tuple[str, int | None], ...] = field(default=(), kw_only=True)
+
+    def file_count(self, language):
+        language = get_language(language).id
+        if language == SOURCE_LANGUAGE:
+            return self.english
+        if language == DEFAULT_TARGET_LANGUAGE:
+            return self.russian
+        return dict(self.language_counts).get(language)
 
 
 def path_identity(path):
@@ -49,9 +59,11 @@ def _check_cancel(cancelled):
         raise CancelledError()
 
 
-def inspect_mod(path, *, manual=False, cancelled=lambda: False, name=None):
-    """Read one descriptor and count the existing EN/RU filename masks."""
+def inspect_mod(path, *, manual=False, cancelled=lambda: False, name=None,
+                target_language=DEFAULT_TARGET_LANGUAGE):
+    """Read one descriptor and count EN plus the selected translation mask."""
     _check_cancel(cancelled)
+    target_language = get_target_language(target_language).id
     root = Path(path).resolve()
     if not root.is_dir():
         return ModInfo(root, root.name, None, None, "unavailable") if manual else None
@@ -60,27 +72,35 @@ def inspect_mod(path, *, manual=False, cancelled=lambda: False, name=None):
         return None
     name = name or root.name
     _check_cancel(cancelled)
+
+    def result(english, translated, state="ready"):
+        # Keep the legacy RU field accurate; other languages are explicit counts.
+        return ModInfo(root, name, english, translated if target_language == DEFAULT_TARGET_LANGUAGE else None,
+                       state, language_counts=(() if target_language == DEFAULT_TARGET_LANGUAGE
+                                               else ((target_language, translated),)))
+
     try:
         # Reuse the same mod-root/containment boundary as source import.
         localisation = mod_localisation(root)
     except (OSError, ValueError):
         # A missing folder is different from an unsafe link outside the mod.
         if not (root / "localisation").exists():
-            return ModInfo(root, name, 0, 0)
-        return ModInfo(root, name, None, None, "unreadable")
+            return result(0, 0)
+        return result(None, None, "unreadable")
     try:
         counts = []
         boundary = localisation.resolve()
-        for pattern in ("*_l_english.yml", "*_l_russian.yml"):
+        for language in (SOURCE_LANGUAGE, target_language):
+            pattern = get_language(language).file_pattern
             count = 0
             for file in localisation.rglob(pattern):
                 _check_cancel(cancelled)
                 if file.is_file() and file.resolve().is_relative_to(boundary):
                     count += 1
             counts.append(count)
-        return ModInfo(root, name, *counts)
+        return result(*counts)
     except (OSError, RuntimeError):
-        return ModInfo(root, name, None, None, "unreadable")
+        return result(None, None, "unreadable")
 
 
 def _children(root, source_available=None):
@@ -133,7 +153,8 @@ def _valid_mods(mods_directory, workshop_directory=None, *, cancelled=lambda: Fa
 
 
 def iter_mods(mods_directory, workshop_directory=None, *, cancelled=lambda: False,
-              source_available=None):
+              source_available=None, target_language=DEFAULT_TARGET_LANGUAGE):
+    target_language = get_target_language(target_language).id
     # Preserve provenance even if the same physical mod is in both explicit
     # sources. Its localization files are inspected only once per discovery.
     inspected = {}
@@ -145,7 +166,7 @@ def iter_mods(mods_directory, workshop_directory=None, *, cancelled=lambda: Fals
                 identity = path_identity(root)
                 info = inspected.get(identity)
                 if info is None:
-                    info = inspect_mod(root, name=name, cancelled=cancelled)
+                    info = inspect_mod(root, name=name, cancelled=cancelled, target_language=target_language)
                 if info is not None:
                     info = replace(info, sources=info.sources | {source})
                     inspected[identity] = info

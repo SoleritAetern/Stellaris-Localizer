@@ -85,8 +85,7 @@ def line_proximity(
     old_entry,
     new_entry,
 ):
-    # Номер строки имеет смысл
-    # только внутри одного файла.
+    # Номера строк сравнимы только внутри одного файла.
     if (
         entry_file(old_entry)
         != entry_file(new_entry)
@@ -136,8 +135,7 @@ def rename_candidate_score(
         new_entry,
     )
 
-    # These are the same two acceptance branches as before. Check necessary
-    # conditions first, before the expensive text SequenceMatcher.ratio().
+    # Check necessary conditions before computing SequenceMatcher.ratio().
     nearby = same_file and line_score >= 0.5
     key_score = _similarity_at_least(old_key, new_key, 0.35 if nearby else 0.60)
     if key_score is None:
@@ -161,163 +159,113 @@ def rename_candidate_score(
 
     return score
 
-def find_renamed_keys(
-    old_index,
-    new_index,
-    *, review_candidates=None,
-):
-    exact_keys = (
-        set(old_index)
-        & set(new_index)
-    )
+def find_renamed_keys(old_index, new_index, *, review_candidates=None):
+    """Rename scoring with bidirectional uniqueness checks."""
+    from collections import defaultdict, deque
 
-    unmatched_old = (
-        set(old_index)
-        - exact_keys
-    )
-
-    unmatched_new = (
-        set(new_index)
-        - exact_keys
-    )
-
-    if (
-        not unmatched_old
-        or not unmatched_new
-    ):
+    exact = old_index.keys() & new_index.keys()
+    old_keys, new_keys = old_index.keys() - exact, new_index.keys() - exact
+    if not old_keys or not new_keys:
         return {}
-
-    # Текст -> старые ключи.
-    # Это позволяет очень быстро ловить
-    # переименование без изменения текста.
-    old_by_text = {}
-
-    for old_key in unmatched_old:
-        old_entry = old_index[
-            old_key
-        ][0]
-
-        old_by_text.setdefault(
-            old_entry["text"],
-            [],
-        ).append(
-            old_key
-        )
-
-    available_old = set(
-        unmatched_old
-    )
-    close_key_matcher = _CloseKeyMatcher(unmatched_old)
-
-    matches = {}
-
-    for new_key in sorted(
-        unmatched_new
-    ):
-        new_entry = new_index[
-            new_key
-        ][0]
-
-        candidates = set()
-
-        # 1. Полностью одинаковый EN-текст.
-        candidates.update(
-            old_by_text.get(
-                new_entry["text"],
-                [],
-            )
-        )
-
-        # 2. Несколько наиболее похожих
-        # старых ключей.
-        close_keys = close_key_matcher.matches(
-            new_key,
-            available_old,
-            n=6,
-            cutoff=0.45,
-        )
-
-        candidates.update(
-            close_keys
-        )
-
-        candidates.intersection_update(
-            available_old
-        )
-
+    old_by_text = defaultdict(set)
+    old_text_entries = {}
+    for key in old_keys:
+        texts = {}
+        for entry in old_index[key]:
+            texts.setdefault(entry["text"], entry)
+            old_by_text[entry["text"]].add(key)
+        old_text_entries[key] = texts
+    close = _CloseKeyMatcher(old_keys)
+    forward, reverse = {}, defaultdict(list)
+    for key in sorted(new_keys):
+        new_entries = new_index[key]
+        candidates = set(close.matches(key, old_keys, n=6, cutoff=0.45))
+        for entry in new_entries:
+            candidates.update(old_by_text.get(entry["text"], ()))
         scored = []
-
         for old_key in candidates:
-            old_entry = old_index[
-                old_key
-            ][0]
+            pairs = [(old_index[old_key][0], new_entries[0])]
+            # Do not score a duplicate group solely on its first EN. Exact EN
+            # representatives avoid a Cartesian product of repeated occurrences.
+            for entry in new_entries:
+                old = old_text_entries[old_key].get(entry["text"])
+                if old is not None and (old is not pairs[0][0] or entry is not pairs[0][1]):
+                    pairs.append((old, entry))
+            scores = [score for old, new in pairs
+                      if (score := rename_candidate_score(old_key, old, key, new)) is not None]
+            if scores:
+                score = max(scores)
+                scored.append((score, old_key))
+                reverse[old_key].append((score, key))
+        if scored:
+            forward[key] = sorted(scored, reverse=True)
+    for values in reverse.values():
+        values.sort(reverse=True)
+    available_old, available_new = set(old_keys), set(forward)
+    old_positions, new_positions = {}, {}
 
-            score = rename_candidate_score(
-                old_key,
-                old_entry,
-                new_key,
-                new_entry,
-            )
+    def leaders(values, available, positions, key):
+        start = positions.get(key, 0)
+        while start < len(values) and values[start][1] not in available:
+            start += 1
+        positions[key] = start
+        best = []
+        for index in range(start, len(values)):
+            value = values[index]
+            if value[1] in available:
+                best.append(value)
+                if len(best) == 2:
+                    break
+        return best
 
-            if score is None:
-                continue
-
-            scored.append(
-                (
-                    score,
-                    old_key,
-                )
-            )
-
-        if not scored:
+    pending, queued = deque(sorted(forward)), set(forward)
+    matches = {}
+    while pending:
+        key = pending.popleft()
+        queued.discard(key)
+        if key not in available_new:
             continue
-
-        scored.sort(
-            reverse=True
-        )
-
-        best_score, best_old_key = (
-            scored[0]
-        )
-
-        # Не доверяем слабым совпадениям.
-        if best_score < 0.78:
-            if review_candidates is not None:
-                review_candidates[new_key] = {"old_key": best_old_key, "score": best_score,
-                                              "reason": "Низкая уверенность совпадения"}
+        best = leaders(forward[key], available_old, new_positions, key)
+        if not best or best[0][0] < 0.78 or (len(best) > 1 and best[0][0] - best[1][0] < 0.08):
             continue
-
-        # Если второй кандидат почти такой же
-        # хороший — случай неоднозначный.
-        if len(scored) > 1:
-            second_score = scored[1][0]
-
-            if (
-                best_score
-                - second_score
-                < 0.08
-            ):
-                if review_candidates is not None:
-                    review_candidates[new_key] = {"old_key": best_old_key, "score": best_score,
-                                                  "reason": "Несколько близких кандидатов",
-                                                  "second_score": second_score}
-                continue
-
-        matches[new_key] = {
-            "old_key": best_old_key,
-            "score": best_score,
-        }
-
-        available_old.remove(
-            best_old_key
-        )
-
+        score, old_key = best[0]
+        other = leaders(reverse[old_key], available_new, old_positions, old_key)
+        if (other[0][1] != key or (len(other) > 1 and other[0][0] - other[1][0] < 0.08)
+                or len(old_index[old_key]) > 1 or len(new_index[key]) > 1):
+            continue
+        matches[key] = {"old_key": old_key, "score": score}
+        available_old.remove(old_key)
+        available_new.remove(key)
+        affected = {new for _, new in reverse[old_key]}
+        for _, alternative in forward[key]:
+            affected.update(new for _, new in reverse[alternative])
+        for new in sorted(affected & available_new - queued):
+            pending.append(new)
+            queued.add(new)
     if review_candidates is not None:
-        # A later, confident match may have claimed an earlier suggestion.
-        for key in list(review_candidates):
-            if review_candidates[key]["old_key"] not in available_old:
-                del review_candidates[key]
+        for key in sorted(available_new):
+            best = leaders(forward[key], available_old, new_positions, key)
+            if not best:
+                continue
+            score, old_key = best[0]
+            other = leaders(reverse[old_key], available_new, old_positions, old_key)
+            occurrence_only = False
+            if score < 0.78:
+                reason = "Низкая уверенность совпадения"
+            elif len(best) > 1 and score - best[1][0] < 0.08:
+                reason = "Несколько близких кандидатов"
+            elif other[0][1] != key or (len(other) > 1 and other[0][0] - other[1][0] < 0.08):
+                reason = "Несколько новых ключей претендуют на одну запись"
+            else:
+                reason = "Несколько вхождений ключа требуют сопоставления"
+                occurrence_only = True
+            review_candidates[key] = {"old_key": old_key, "score": score, "reason": reason,
+                                      "candidate_old_keys": [old for _, old in forward[key] if old in available_old],
+                                      "occurrence_only": occurrence_only}
+            if len(best) > 1:
+                review_candidates[key]["second_score"] = best[1][0]
     return matches
+
 
 def compare_indexes(
     old_index,
@@ -327,10 +275,6 @@ def compare_indexes(
     *, rename_matches=None,
 ):
     results = []
-
-    # -------------------------
-    # Сначала ищем переименования
-    # -------------------------
 
     if rename_matches is not None:
         pass  # Preview has already resolved (or explicitly rejected) candidates.
@@ -350,10 +294,6 @@ def compare_indexes(
         in rename_matches.values()
     }
 
-    # -------------------------
-    # Общий список ключей
-    # -------------------------
-
     if has_old_source:
         all_keys = (
             set(old_index)
@@ -368,16 +308,9 @@ def compare_indexes(
 
     for key in sorted(all_keys):
 
-        # Старый ключ уже был сопоставлен
-        # с новым как RENAMED.
-        # Отдельную REMOVED-запись
-        # для него больше не создаём.
+        # Сопоставленные RENAMED-ключи не создают отдельные REMOVED-записи.
         if key in renamed_old_keys:
             continue
-
-        # -------------------------
-        # Переименованный ключ
-        # -------------------------
 
         if key in rename_matches:
             rename_info = (
@@ -396,10 +329,7 @@ def compare_indexes(
                 key
             ][0]
 
-            # Если RU уже вручную перевели
-            # на новый ключ — используем его.
-            #
-            # Иначе переносим RU со старого ключа.
+            # Ручной RU нового ключа имеет приоритет перед переносом со старого.
             ru_entries = ru_index.get(
                 key,
                 [],
@@ -467,10 +397,6 @@ def compare_indexes(
 
             continue
 
-        # -------------------------
-        # Обычное сравнение
-        # -------------------------
-
         old_entries = old_index.get(
             key,
             [],
@@ -503,10 +429,6 @@ def compare_indexes(
             if ru_entries
             else None
         )
-
-        # -------------------------
-        # Источник
-        # -------------------------
 
         if not has_old_source:
             if new_entry:
@@ -553,10 +475,6 @@ def compare_indexes(
 
         else:
             source_status = "NO_SOURCE"
-
-        # -------------------------
-        # Перевод
-        # -------------------------
 
         if source_status == "NEW":
             if ru_entry:

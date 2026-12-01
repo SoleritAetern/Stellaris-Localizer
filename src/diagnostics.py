@@ -112,6 +112,8 @@ def text_diagnostics(text, *, file, line, key=None, source=None, scope="source",
 def duplicate_diagnostics(entries, source=None):
     by_key = defaultdict(list)
     for entry in entries:
+        if entry.get("kind", "ENTRY") != "ENTRY":
+            continue
         by_key[entry["key"]].append(entry)
     diagnostics = []
     for key, occurrences in by_key.items():

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
+from .confirmation_dialogs import exec_confirmation
 from .text_overlays import SelectionHighlighter
 from .search_selection import SearchSelectionCapture
 from .local_find_text import GlossaryFindTarget
@@ -346,7 +347,8 @@ class TextGlossaryPage(QWidget):
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
         self.stack = QStackedWidget()
-        for scope, label in (("project", "Project"), ("global", "Global")):
+        for scope, label in (("project", QCoreApplication.translate("glossary_text", "Глоссарий проекта")),
+                             ("global", QCoreApplication.translate("glossary_text", "Общий глоссарий"))):
             button = QToolButton()
             button.setText(label)
             button.setCheckable(True)
@@ -433,7 +435,7 @@ class TextGlossaryPage(QWidget):
         except (OSError, UnicodeError) as error:
             self.load_state[scope] = "failed"
             self.expected.pop(scope, None)
-            self.errors[scope] = QCoreApplication.translate("glossary_text", "{0}: не удалось прочитать {1}\n{2}").format(scope, path, error)
+            self.errors[scope] = QCoreApplication.translate("glossary_text", "{0}: не удалось прочитать {1}\n{2}").format(self.buttons[scope].text(), path, error)
             editor.setReadOnly(True)
         self.presentation_changed.emit()
 
@@ -477,7 +479,7 @@ class TextGlossaryPage(QWidget):
                 self.errors.pop(scope, None)
             except (OSError, ValueError) as error:
                 successful = False
-                self.errors[scope] = QCoreApplication.translate("glossary_text", "{0}: не удалось сохранить {1}\n{2}").format(scope, path, error)
+                self.errors[scope] = QCoreApplication.translate("glossary_text", "{0}: не удалось сохранить {1}\n{2}").format(self.buttons[scope].text(), path, error)
         self.show_errors()
         if not successful and show_error:
             QMessageBox.warning(self, QCoreApplication.translate("glossary_text", "Глоссарий не сохранён"), self.notice.text())
@@ -500,15 +502,15 @@ class TextGlossaryPage(QWidget):
         box = QMessageBox(self)
         box.setWindowTitle(QCoreApplication.translate("glossary_text", "Глоссарий не сохранён"))
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setText(QCoreApplication.translate("glossary_text", "Не удалось сохранить изменения Glossary. Несохранённый текст остаётся в редакторе."))
-        box.setInformativeText(QCoreApplication.translate("glossary_text", "Можно сохранить несохранённый текст в отдельные копии или закрыть окно без его сохранения. При закрытии без сохранения этот текст будет потерян."))
+        box.setText(QCoreApplication.translate("glossary_text", "Не удалось сохранить изменения глоссария. Несохранённый текст остаётся в редакторе."))
+        box.setInformativeText(QCoreApplication.translate("glossary_text", "Сохраните изменения в отдельные файлы или закройте окно без сохранения. Во втором случае изменения будут потеряны."))
         box.setDetailedText(self.notice.text())
         backup = box.addButton(QCoreApplication.translate("glossary_text", "Сохранить копии…"), QMessageBox.ButtonRole.ActionRole)
         discard = box.addButton(QCoreApplication.translate("glossary_text", "Закрыть без сохранения"), QMessageBox.ButtonRole.DestructiveRole)
         cancel = box.addButton(QCoreApplication.translate("glossary_text", "Отмена"), QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(backup)
         box.setEscapeButton(cancel)
-        box.exec()
+        exec_confirmation(box)
         chosen = box.clickedButton()
         accepted = chosen is discard or (chosen is backup and self.save_recovery_copies())
         box.deleteLater()
@@ -524,14 +526,14 @@ class TextGlossaryPage(QWidget):
             if not self.dirty[scope]:
                 continue
             filename, _ = QFileDialog.getSaveFileName(
-                self, QCoreApplication.translate("glossary_text", "Сохранить копию Glossary · {0}").format(scope),
+                self, QCoreApplication.translate("glossary_text", "Сохранить копию глоссария · {0}").format(self.buttons[scope].text()),
                 str(self.paths[scope].parent / f"glossary-{scope}-recovery.txt"), QCoreApplication.translate("glossary_text", "Текст (*.txt)"))
             if not filename:
                 return False
             try:
                 path = Path(filename).resolve()
                 if path in used or any(path == original.resolve() for original in self.paths.values()):
-                    raise OSError(QCoreApplication.translate("glossary_text", "Для копии выберите отдельный файл, отличный от исходных Glossary и других копий."))
+                    raise OSError(QCoreApplication.translate("glossary_text", "Для копии выберите отдельный файл, отличный от исходных файлов глоссария и других копий."))
                 output = QSaveFile(str(path))
                 output.setDirectWriteFallback(False)
                 if not output.open(QIODevice.OpenModeFlag.WriteOnly):

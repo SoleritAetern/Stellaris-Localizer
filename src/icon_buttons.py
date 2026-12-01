@@ -12,6 +12,7 @@ class _HoverCaption(QObject):
         self.window = None
         button.setAccessibleName(label)
         button.setToolTip(label)
+        button.setProperty("_calloutTooltipManual", True)
         self.label = QLabel(label, button, Qt.WindowType.ToolTip
                             | Qt.WindowType.WindowTransparentForInput
                             | Qt.WindowType.WindowDoesNotAcceptFocus)

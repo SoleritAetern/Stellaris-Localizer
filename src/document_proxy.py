@@ -20,9 +20,12 @@ class DocumentFilterProxy(QAbstractProxyModel):
         self.items = []
         self.source_to_display = {}
         self._filter_update_depth = 0
+        self._plain_attention = False
         super().setSourceModel(entry_filter.sourceModel())
-        for signal in (entry_filter.modelReset, entry_filter.rowsInserted, entry_filter.rowsRemoved, entry_filter.layoutChanged):
+        for signal in (entry_filter.modelReset, entry_filter.layoutChanged):
             signal.connect(self.rebuild)
+        entry_filter.rowsInserted.connect(self._rows_inserted)
+        entry_filter.rowsRemoved.connect(self._rows_removed)
         entry_filter.dataChanged.connect(self._data_changed)
         source = self.sourceModel()
         if hasattr(source, "translationBatchAboutToChange"):
@@ -107,12 +110,37 @@ class DocumentFilterProxy(QAbstractProxyModel):
                                              "element_id": f"{document.file}#{element.line}:{element.kind}",
                                              "text": raw.rstrip("\r\n")}))
         items.extend((row, None) for row in filtered if row not in used)
+        self._plain_attention = self.mode == "ATTENTION"
         if items == self.items:
             return
         self.beginResetModel()
         self.items = items
         self.source_to_display = {source: display for display, (source, _) in enumerate(items) if source is not None}
         self.endResetModel()
+
+    def _rows_inserted(self, parent, first, last):
+        if self._filter_update_depth:
+            return
+        if not self._plain_attention or self.mode != "ATTENTION":
+            self.rebuild()
+            return
+        additions = [(self.entry_filter.mapToSource(self.entry_filter.index(i, 0)).row(), None)
+                     for i in range(first, last + 1)]
+        self.beginInsertRows(QModelIndex(), first, last)
+        self.items[first:first] = additions
+        self.source_to_display = {source: display for display, (source, _) in enumerate(self.items)}
+        self.endInsertRows()
+
+    def _rows_removed(self, parent, first, last):
+        if self._filter_update_depth:
+            return
+        if not self._plain_attention or self.mode != "ATTENTION":
+            self.rebuild()
+            return
+        self.beginRemoveRows(QModelIndex(), first, last)
+        del self.items[first:last + 1]
+        self.source_to_display = {source: display for display, (source, _) in enumerate(self.items)}
+        self.endRemoveRows()
 
     def _data_changed(self, top, bottom, roles):
         for i in range(top.row(), bottom.row() + 1):
