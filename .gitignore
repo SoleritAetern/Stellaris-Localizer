@@ -1,0 +1,73 @@
+# Python environments, caches and Qt tooling
+.venv/
+venv/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.pyre/
+.pytype/
+.qmake.stash
+.qmlcache/
+
+# Build output and packaged releases
+/build/
+/dist/
+/artifacts/
+*.exe
+*.msi
+*.zip
+*.rar
+*.7z
+*.tar
+*.gz
+
+# Local projects and settings
+/Projects/
+/samples/
+*.slproj
+.env
+.env.*
+!.env.example
+
+# Local tests and diagnostics
+/tests/
+/real_test/
+.revision-test-*/
+*.prof
+*.pstats
+*.lprof
+*.trace
+*.dmp
+*.log
+*.jsonl
+
+# Local entry point and private development notes
+/main.py
+/.dev/
+/AUDIT_REPORT.md
+/docs/releases.md
+/docs/update_installation.md
+
+# Only the build and signing tools are part of the public source tree.
+/tools/*
+!/tools/build_release.py
+!/tools/release_signing.py
+
+# Temporary files, editors and desktop metadata
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
